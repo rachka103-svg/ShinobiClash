@@ -24,7 +24,11 @@ from starlette.middleware.cors import CORSMiddleware
 from motor.motor_asyncio import AsyncIOMotorClient
 from bson import ObjectId
 from pydantic import BaseModel, EmailStr, Field
-from emergentintegrations.llm.chat import LlmChat, UserMessage
+try:
+    from emergentintegrations.llm.chat import LlmChat, UserMessage
+except Exception:  # private package not available in this dev environment
+    LlmChat = None
+    UserMessage = None
 
 import game_data as gd
 import expansion_systems as ex
@@ -223,6 +227,10 @@ class BattleCompleteIn(BaseModel):
 class SummonIn(BaseModel):
     currency: str = "ryo"  # "ryo" | "ticket" | "gems"
     count: int = 1         # 1 | 10
+
+
+class NewbieSummonIn(BaseModel):
+    action: str = "roll"   # "peek" | "roll" | "keep"
 
 
 class EvolveIn(BaseModel):
@@ -822,6 +830,8 @@ def public_user(user: dict) -> dict:
         "pity": user.get("pity") or gd.fresh_pity_state(),
         "team": user.get("team", []),
         "cleared_stages": user.get("cleared_stages", []),
+        "cleared_chapters": user.get("cleared_chapters", []),
+        "cleared_trials": user.get("cleared_trials", []),
         "spire_floor": user.get("spire_floor", 0),
         "spire_floors": user.get("spire_floors", {}),
         "wins": user.get("wins", 0),
@@ -934,7 +944,12 @@ async def register(body: RegisterIn, response: Response):
     email = body.email.lower()
     if await db.users.find_one({"email": email}):
         raise HTTPException(status_code=400, detail="Email already registered")
-    starters = [new_ninja_instance(tid) for tid in gd.STARTER_NINJAS]
+    # Beginner gift: Freyja (the beginner hero) is granted as the squad
+    # leader / first card, ahead of the standard starter trio. The team is
+    # capped to the level-1 squad size (3), so Freyja leads while the third
+    # starter sits on the bench until the 4th slot unlocks at Lv.10.
+    gift = new_ninja_instance(gd.BEGINNER_GIFT_HERO)
+    starters = [gift] + [new_ninja_instance(tid) for tid in gd.STARTER_NINJAS]
     doc = {
         "email": email,
         "password_hash": hash_password(body.password),
@@ -947,10 +962,13 @@ async def register(body: RegisterIn, response: Response):
         "gems": 100,
         "inventory": {"exp_tome_minor": 5, "exp_tome_greater": 1, "summon_ticket": 1},
         "ninjas": starters,
-        "team": [s["instance_id"] for s in starters],
+        "team": [s["instance_id"] for s in starters[:3]],
         "cleared_stages": [],
+        "cleared_chapters": [],
+        "cleared_trials": [],
         "wins": 0,
         "losses": 0,
+        "newbie_summon": {"used": False, "session": None, "attempts": 0},
         "energy": gd.compute_energy(None),
         "daily": gd.fresh_daily_state(),
         "login": gd.fresh_login_state(),
@@ -1578,6 +1596,18 @@ def _apply_campaign_first_clear_bonus(user: dict, stage: dict, stage_id: str, cl
                     ninjas.append(new_ninja_instance(drop))
                     rewards["ninja"] = {"template_id": drop, "name": tmpl["name"], "rarity": tmpl["rarity"]}
 
+    # Chapter-completion bonus — when this first clear completes the entire
+    # chapter (every stage in it now cleared) and the chapter bonus hasn't
+    # been claimed yet, grant the one-time chapter-clear Gems.
+    chapter = stage.get("chapter", 1)
+    chapter_stages = gd.STAGES_BY_CHAPTER.get(chapter, [])
+    cleared_chapters = user.setdefault("cleared_chapters", [])
+    if chapter_stages and chapter not in cleared_chapters and all(s in cleared for s in chapter_stages):
+        cleared_chapters.append(chapter)
+        user["gems"] = user.get("gems", 0) + gd.CHAPTER_CLEAR_GEMS
+        rewards["chapter_gems"] = gd.CHAPTER_CLEAR_GEMS
+        rewards["chapter_complete"] = chapter
+
 
 @api_router.post("/game/battle/complete")
 async def battle_complete(body: BattleCompleteIn, user: dict = Depends(get_current_user)):
@@ -1655,7 +1685,9 @@ async def battle_complete(body: BattleCompleteIn, user: dict = Depends(get_curre
         {"_id": user["_id"]},
         {"$set": {"ryo": user["ryo"], "gems": user.get("gems", 0), "level": user["level"], "exp": user["exp"],
                   "ninjas": ninjas, "inventory": inventory, "cleared_stages": cleared, "wins": user["wins"],
-                  "daily": user["daily"], "gear": user.get("gear", []), "crystals": user.get("crystals", [])}},
+                  "daily": user["daily"], "gear": user.get("gear", []),
+                  "cleared_chapters": user.get("cleared_chapters", []),
+                  "crystals": user.get("crystals", [])}},
     )
     user["cleared_stages"] = cleared
     return {"profile": public_user(user), "rewards": rewards, "result": "win", "first_clear": first_clear, "level_up": level_up}
@@ -2786,6 +2818,16 @@ async def trial_complete(body: TrialCompleteIn, user: dict = Depends(get_current
     if body.result != "win":
         return {"profile": public_user(user), "rewards": None, "result": "lose"}
     rw = trial["rewards"]
+    # First-clear Gems (beginner progression) — tracked per trial so the
+    # bonus is paid exactly once for each trial/dungeon the first time it's
+    # cleared, not on every repeat farm run.
+    cleared_trials = user.get("cleared_trials", [])
+    first_clear = body.trial_id not in cleared_trials
+    gems_gained = 0
+    if first_clear:
+        cleared_trials.append(body.trial_id)
+        gems_gained = gd.FIRST_CLEAR_GEMS
+        user["gems"] = user.get("gems", 0) + gems_gained
     user["ryo"] = user.get("ryo", 0) + rw.get("ryo", 0)
     hero_exp = distribute_hero_exp(user, body.participants or list(user.get("team", [])), body.survivors, rw.get("hero_exp", 40))
     inventory = user.get("inventory", {})
@@ -2814,13 +2856,15 @@ async def trial_complete(body: TrialCompleteIn, user: dict = Depends(get_current
     if total_levels:
         bump_mission(user, "hero_levelup", total_levels)
     await db.users.update_one({"_id": user["_id"]}, {"$set": {
-        "ryo": user["ryo"], "ninjas": user["ninjas"], "inventory": inventory, "daily": user["daily"],
-        "gear": user.get("gear", []), "level": user["level"], "exp": user["exp"]}})
+        "ryo": user["ryo"], "gems": user.get("gems", 0), "ninjas": user["ninjas"], "inventory": inventory, "daily": user["daily"],
+        "gear": user.get("gear", []), "level": user["level"], "exp": user["exp"],
+        "cleared_trials": cleared_trials}})
     items_out = dict(rw.get("items", {}))
     if blueprint_reward:
         items_out[blueprint_reward] = items_out.get(blueprint_reward, 0) + 1
     return {"profile": public_user(user),
-            "rewards": {"ryo": rw.get("ryo", 0), "items": items_out, "hero_exp": hero_exp, "gear": gear_reward},
+            "rewards": {"ryo": rw.get("ryo", 0), "gems": gems_gained, "first_clear": first_clear,
+                        "items": items_out, "hero_exp": hero_exp, "gear": gear_reward},
             "result": "win", "level_up": level_up}
 
 
@@ -3143,8 +3187,19 @@ def _save_portrait_png(hid: str, image_b64: str) -> str:
     return f"/custom/{hid}.png?v={int(time.time())}"
 
 
+def _require_llm():
+    """Raises a clear 503 when the optional emergentintegrations package (or its
+    EMERGENT_LLM_KEY) isn't available, so AI hero/art generation degrades
+    gracefully instead of crashing the whole API."""
+    if LlmChat is None:
+        raise HTTPException(status_code=503, detail="AI generation unavailable (emergentintegrations not installed)")
+    if not os.environ.get("EMERGENT_LLM_KEY") or os.environ["EMERGENT_LLM_KEY"] == "placeholder-not-a-real-key":
+        raise HTTPException(status_code=503, detail="AI generation unavailable (EMERGENT_LLM_KEY not configured)")
+
+
 async def _ai_hero_design(body: HeroGenerateIn) -> dict:
     """Use the LLM to design stats/lore/element/role as structured JSON."""
+    _require_llm()
     key = os.environ["EMERGENT_LLM_KEY"]
     chosen_el = body.element if body.element in gd.ELEMENTS else None
     chosen_rar = body.rarity if body.rarity in gd.RARITIES else None
@@ -3195,6 +3250,7 @@ async def _ai_hero_design(body: HeroGenerateIn) -> dict:
 
 
 async def _ai_hero_portrait(hid: str, name: str, element: str, role: str, lore: str, rarity: str = "SR") -> str:
+    _require_llm()
     key = os.environ["EMERGENT_LLM_KEY"]
     chat = LlmChat(api_key=key, session_id=f"hero-art-{uuid.uuid4()}",
                    system_message="You generate high-quality, richly varied anime character portraits.")
@@ -3572,6 +3628,78 @@ async def admin_set_economy(body: dict = Body(...), _: dict = Depends(get_admin_
 
 
 # ---------------------------------------------------------------------------
+# ADMIN — Game Tuning: growth curves, energy, summon weights. Live knobs
+# that mutate game_data attributes and persist to Mongo for restarts.
+# ---------------------------------------------------------------------------
+async def load_tuning():
+    doc = await db.game_config.find_one({"_id": "tuning"}) or {}
+    scalars = doc.get("scalars") or {}
+    gd.apply_tuning(scalars)
+    gem_w = doc.get("summon_weights_gem")
+    if isinstance(gem_w, dict):
+        gd.SUMMON_WEIGHTS = {r: max(1, int(w)) for r, w in gem_w.items() if r in gd.SUMMON_WEIGHTS}
+    gold_w = doc.get("summon_weights_gold")
+    if isinstance(gold_w, dict):
+        gd.GOLD_SUMMON_WEIGHTS = {r: max(1, int(w)) for r, w in gold_w.items() if r in gd.GOLD_SUMMON_WEIGHTS}
+
+
+@api_router.get("/admin/tuning")
+async def admin_get_tuning(_: dict = Depends(get_admin_user)):
+    return {
+        "tuning": gd.tuning_snapshot(),
+        "summon_weights_gem": dict(gd.SUMMON_WEIGHTS),
+        "summon_weights_gold": dict(gd.GOLD_SUMMON_WEIGHTS),
+        "summon_rates": gd.summon_rates("gems"),
+        "summon_rates_ryo": gd.summon_rates("ryo"),
+    }
+
+
+@api_router.post("/admin/tuning")
+async def admin_set_tuning(body: dict = Body(...), _: dict = Depends(get_admin_user)):
+    scalars = body.get("tuning") or {}
+    gd.apply_tuning(scalars)
+    persist = {"scalars": gd.tuning_snapshot()}
+    gem_w = body.get("summon_weights_gem")
+    if isinstance(gem_w, dict):
+        gd.SUMMON_WEIGHTS = {r: max(1, int(w)) for r, w in gem_w.items() if r in gd.SUMMON_WEIGHTS}
+        persist["summon_weights_gem"] = dict(gd.SUMMON_WEIGHTS)
+    gold_w = body.get("summon_weights_gold")
+    if isinstance(gold_w, dict):
+        gd.GOLD_SUMMON_WEIGHTS = {r: max(1, int(w)) for r, w in gold_w.items() if r in gd.GOLD_SUMMON_WEIGHTS}
+        persist["summon_weights_gold"] = dict(gd.GOLD_SUMMON_WEIGHTS)
+    await db.game_config.update_one({"_id": "tuning"}, {"$set": persist}, upsert=True)
+    return {
+        "tuning": gd.tuning_snapshot(),
+        "summon_weights_gem": dict(gd.SUMMON_WEIGHTS),
+        "summon_weights_gold": dict(gd.GOLD_SUMMON_WEIGHTS),
+        "summon_rates": gd.summon_rates("gems"),
+        "summon_rates_ryo": gd.summon_rates("ryo"),
+    }
+
+
+# ---------------------------------------------------------------------------
+# ADMIN — Hero base-stat overrides: tweak any hero's stats live (static or
+# custom). Persisted separately so static catalog art/lore is preserved.
+# ---------------------------------------------------------------------------
+async def load_stat_overrides():
+    doc = await db.game_config.find_one({"_id": "stat_overrides"}) or {}
+    gd.apply_stat_overrides(doc.get("overrides") or {})
+
+
+@api_router.post("/admin/hero/stats")
+async def admin_set_hero_stats(body: dict = Body(...), _: dict = Depends(get_admin_user)):
+    hid = body.get("template_id")
+    if hid not in gd.CATALOG_BY_ID:
+        raise HTTPException(status_code=404, detail="Hero not found")
+    stats = body.get("base_stats") or {}
+    if not gd.set_stat_override(hid, stats):
+        raise HTTPException(status_code=400, detail="Could not set stats")
+    await db.game_config.update_one({"_id": "stat_overrides"},
+                                    {"$set": {"overrides": gd.stat_overrides_snapshot()}}, upsert=True)
+    return {"hero": _hero_public(gd.CATALOG_BY_ID[hid])}
+
+
+# ---------------------------------------------------------------------------
 # ADMIN — Game Config (Balance, Heroes & Stats). Hybrid DB-backed overrides
 # applied live to game_data module attributes + persisted to Mongo.
 # ---------------------------------------------------------------------------
@@ -3785,6 +3913,7 @@ def _build_art_prompt(name: str, description: str, element: Optional[str], style
 
 
 async def _generate_art_image(prompt: str, model_id: str):
+    _require_llm()
     key = os.environ["EMERGENT_LLM_KEY"]
     chat = LlmChat(api_key=key, session_id=f"art-{uuid.uuid4()}",
                    system_message="You generate high-quality, richly detailed anime character art.")
@@ -3798,6 +3927,7 @@ async def _generate_art_image(prompt: str, model_id: str):
 
 @api_router.post("/admin/art/describe")
 async def admin_art_describe(body: ArtDescribeIn, _: dict = Depends(get_admin_user)):
+    _require_llm()
     key = os.environ["EMERGENT_LLM_KEY"]
     system = (
         "You are a concept artist for an anime ninja game. Given a character's traits, write a vivid, "
@@ -3851,6 +3981,8 @@ async def startup():
     await load_catalog_config()
     await load_banner()
     await load_economy()
+    await load_tuning()
+    await load_stat_overrides()
     await load_gear_config()
     await ac.load_game_config(db)
     await ac.load_stage_overrides(db)

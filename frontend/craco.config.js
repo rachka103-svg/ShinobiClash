@@ -61,19 +61,11 @@ let webpackConfig = {
 };
 
 webpackConfig.devServer = (devServerConfig) => {
-  // Proxy /api to the backend so the SPA and API share one origin
-  // (cookie auth works without cross-site SameSite/Secure gymnastics).
-  devServerConfig.proxy = {
-    "/api": {
-      target: "http://backend:8000",
-      changeOrigin: true,
-      secure: false,
-    },
-  };
-  // The preview is served through a proxy hostname that changes between
-  // environments — accept any host.
+  // Allow the preview's external hostname (changes whenever the env is recreated).
   devServerConfig.allowedHosts = "all";
-
+  // NOTE: /api is proxied to the backend by src/setupProxy.js (createProxyMiddleware),
+  // which keeps cookie auth same-origin. Do not add devServer.proxy for /api here —
+  // that would double-handle the same requests.
   // Add health check endpoints if enabled
   if (config.enableHealthCheck && setupHealthEndpoints && healthPluginInstance) {
     const originalSetupMiddlewares = devServerConfig.setupMiddlewares;

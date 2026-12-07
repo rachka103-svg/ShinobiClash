@@ -5,7 +5,7 @@
   "secrets": [
     {
       "name": "EMERGENT_LLM_KEY",
-      "description": "API key for the emergent.sh LLM service used by the AI art/hero-generation endpoints (emergentintegrations). Not required to boot the app — the core game runs without it; only AI-art features need it.",
+      "description": "Emergent 'Universal Key' used by the AI hero-design and portrait/art generation features (calls OpenAI + Gemini via the private `emergentintegrations` package). Optional at boot — the app runs fully without it and those AI endpoints return HTTP 503 until a real key is set. Obtain it from your Emergent dashboard.",
       "requiredAtBoot": false
     }
   ]

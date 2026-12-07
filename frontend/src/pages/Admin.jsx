@@ -13,6 +13,7 @@ import DashboardTab from "@/components/admin/DashboardTab";
 import GearTab from "@/components/admin/GearTab";
 import TsukuyomiTab from "@/components/admin/TsukuyomiTab";
 import EnemyGalleryTab from "@/components/admin/EnemyGalleryTab";
+import Tuning from "@/components/admin/Tuning";
 
 const ELEMENTS = ["Fire", "Water", "Wind", "Earth", "Lightning", "Dark", "Light"];
 const RARITIES = ["R", "SR", "SSR", "UR", "LR", "LLR", "GR"];
@@ -66,7 +67,7 @@ export default function Admin() {
       </div>
 
       <div className="flex items-center gap-2 mb-6 flex-wrap">
-        {[["dashboard", `Dashboard (${catalog.length})`], ["generate", "AI Generator"], ["art", "Art Studio"], ["manage", `Manage Heroes`], ["balance", "Balance"], ["herostats", "Hero Stats"], ["stages", "Stages & Bosses"], ["gear", "Gear"], ["tsukuyomi", "Tsukuyomi"], ["enemies", "Enemy Gallery"], ["players", "Players"], ["economy", "Economy"]].map(([id, lbl]) => (
+        {[["dashboard", `Dashboard (${catalog.length})`], ["generate", "AI Generator"], ["art", "Art Studio"], ["manage", `Manage Heroes`], ["balance", "Balance"], ["tuning", "Game Tuning"], ["herostats", "Hero Stats"], ["stages", "Stages & Bosses"], ["gear", "Gear"], ["tsukuyomi", "Tsukuyomi"], ["enemies", "Enemy Gallery"], ["players", "Players"], ["economy", "Economy"]].map(([id, lbl]) => (
           <button key={id} data-testid={`admin-tab-${id}`} onClick={() => setTab(id)}
             className={`px-4 py-2 rounded-full text-sm font-bold transition-all ${tab === id ? "bg-chakra text-[#05050A]" : "text-slate-600 bg-black/[0.04] hover:bg-black/10"}`}>
             {lbl}
@@ -78,6 +79,7 @@ export default function Admin() {
         : tab === "generate" ? <Generator onSaved={refreshCatalog} />
         : tab === "art" ? <ArtStudio catalog={catalog} onApplied={refreshCatalog} />
         : tab === "balance" ? <BalanceTab />
+        : tab === "tuning" ? <Tuning />
         : tab === "herostats" ? <HeroStatsTab />
         : tab === "stages" ? <StagesTab />
         : tab === "tsukuyomi" ? <TsukuyomiTab />

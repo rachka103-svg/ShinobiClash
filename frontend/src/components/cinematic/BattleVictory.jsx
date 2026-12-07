@@ -63,6 +63,8 @@ export default function BattleVictory({ open, result, mode, floor, onBack, onNex
   if (rewards && isVictory) {
     if (rewards.ryo != null) rewardItems.push({ icon: "ryo", label: `${rewards.ryo} RYO`, color: "#FFCA28", delay: 0 });
     if (rewards.gems > 0) rewardItems.push({ icon: "gems", label: `${rewards.gems} GEMS`, color: "#D500F9", delay: 0.3 });
+    // Chapter-completion bonus (granted once, when the last stage of a chapter is cleared)
+    if (rewards.chapter_gems > 0) rewardItems.push({ icon: "gems", label: `${rewards.chapter_gems} CHAPTER ${rewards.chapter_complete} GEMS`, color: "#00E676", delay: 0.45 });
     if (rewards.exp != null) rewardItems.push({ icon: "exp", label: `${rewards.exp} EXP`, color: "#00E5FF", delay: 0.6 });
   }
 

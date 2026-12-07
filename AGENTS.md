@@ -1,22 +1,37 @@
 # Base44 Dev Environment — Shinobi Clash
 
-Fullstack gacha battle game: FastAPI + MongoDB backend, React (CRA/craco + Tailwind) frontend.
+Anime ninja gacha RPG: **React (CRA + CRACO)** frontend + **FastAPI** backend + **MongoDB**.
 
-## Architecture (single-origin)
-- **frontend** (port 3000, public): `craco start` dev server. `REACT_APP_BACKEND_URL` is empty so the axios client calls `/api`, which the craco dev-server proxy forwards to the backend. This keeps cookie auth (httpOnly, SameSite=Lax) same-origin.
-- **backend** (internal, 8000): `uvicorn server:app --reload`. Not exposed publicly; reached only via the frontend proxy.
-- **mongo** (internal): `mongo:7`, no auth, healthchecked.
+## Run
+```bash
+docker compose -f docker-compose.base44.yml up -d
+```
+Frontend (web entry point) is on **host port 3000**. Health check: `GET /` returns the CRA HTML; `GET /api/` returns `{"message":"Shinobi Clash API online"}`.
 
-## Setup quirks
-- `emergentintegrations==0.2.0` (proprietary emergent.sh LLM library) is NOT installable outside the emergent.sh platform. The compose command writes a local stub package to `/opt/stubs` (kept out of the repo) and puts it on `PYTHONPATH`, so `server.py` imports and boots. The stub raises `RuntimeError` when the AI-art LLM endpoints are actually called — they return their existing 502/500 error. The rest of the game is unaffected.
-- `litellm` (custom wheel) is skipped during install since it's only a dependency of the stubbed `emergentintegrations`.
-- Backend writes generated portraits to `frontend/public/custom/` — both services share the repo bind-mount at `/app`, so the frontend dev server serves them.
-- The craco config was extended with a `/api` proxy and `allowedHosts: "all"` so the preview's external hostname is accepted.
+## Architecture / wiring (important)
+- **Single-origin via dev proxy.** The app uses cookie-based auth (`withCredentials`, httpOnly JWT cookies with `samesite=lax`). To keep cookies same-origin in the browser, the frontend's axios baseURL is set to the relative `/api` (`REACT_APP_BACKEND_URL=` empty) and `frontend/src/setupProxy.js` proxies `/api` → `http://backend:8000`. Do NOT point `REACT_APP_BACKEND_URL` at a cross-origin URL or auth cookies will not be sent, and do not also add `devServer.proxy` in `craco.config.js` (that would double-handle `/api`).
+- **Shared repo mount.** Both `backend` and `web` mount the whole repo at `/app`. The backend writes AI-generated portraits to `frontend/public/custom/` (served by the CRA dev server at `/custom/<id>.png`), so the shared mount is required — do not give the backend its own isolated volume.
+- **External hostname.** `craco.config.js` sets `devServerConfig.allowedHosts = "all"` so the preview's changing external hostname is accepted. `HOST=0.0.0.0` binds all interfaces.
 
-## Credentials
-- Local infra (Mongo, JWT secret, admin user) is generated inline in compose — not secrets.
-- `EMERGENT_LLM_KEY` is an external secret (emergent.sh LLM API). Not required to boot; needed only for AI-art features. Provide it via the Base44 secrets UI; it lands in `/run/base44/app.env` and overrides the placeholder in `.env.base44-defaults`.
-- Default admin login: `admin@shinobi.com` / `admin123`.
+## The `emergentintegrations` package (known limitation)
+`emergentintegrations==0.2.0` is a **private** Emergent package — it is NOT on public PyPI and is normally pre-installed in Emergent's base image. It cannot be installed here. It is only used for AI hero-design / portrait / art generation (`LlmChat`, `UserMessage`).
+- The import in `backend/server.py` is wrapped in try/except and a `_require_llm()` guard makes those endpoints return **HTTP 503** instead of crashing the server.
+- `backend/requirements.base44.txt` is `requirements.txt` **minus** `emergentintegrations` and the heavy `litellm` wheel (only a dep of emergentintegrations). The compose installs this filtered file.
+- To enable AI features: provide a real `EMERGENT_LLM_KEY` (Emergent Universal Key) AND make the `emergentintegrations` package importable (e.g. install the wheel into the backend container), then remove the try/except.
+
+## Secrets
+- `EMERGENT_LLM_KEY` — optional. Placeholder lives in `.env.base44-defaults` (first env_file); a real value from the Base44 Secrets dashboard overrides it via `/run/base44/app.env` (last env_file). Not required to boot.
+- `MONGO_URL`, `DB_NAME`, `JWT_SECRET`, `ADMIN_EMAIL`, `ADMIN_PASSWORD`, `FRONTEND_URL` are local-infra/generated values set inline in compose `environment:` — NOT secrets.
+
+## Default admin login
+`admin@shinobi.com` / `admin123` (seeded on startup, configurable via `ADMIN_EMAIL`/`ADMIN_PASSWORD`).
+
+## Live reload
+- Frontend: CRA/webpack HMR on edit (`CHOKIDAR_USEPOLLING`/`WATCHPACK_POLLING` are on because the source is bind-mounted).
+- Backend: `uvicorn --reload` watches `/app/backend` (`WATCHFILES_FORCE_POLLING` is on for the same reason).
+
+## Tests
+Backend pytest suite: `docker compose -f docker-compose.base44.yml exec backend pytest` (config in `backend/pytest.ini`). Note: tests covering AI endpoints may need `emergentintegrations`.
 
 ## Verify it works
 ```bash
@@ -25,7 +40,7 @@ docker compose -f docker-compose.base44.yml up -d
 curl -sf -H "Host: external-preview.example.com" http://localhost:3000/ -o /dev/null   # 200
 curl -sf -H "Host: external-preview.example.com" http://localhost:3000/api/            # {"message":"Shinobi Clash API online"}
 ```
-Frontend changes hot-reload; backend changes reload via uvicorn `--reload`. If a change isn't picked up, call `reload_preview`.
+If a change isn't picked up, call `reload_preview`.
 
 ## Repo fix applied during setup
 - Commit `efb9c98` appended a block of placeholder stubs (`def _kit_support(): ...`, `_ROLE_KIT_BUILDERS = {...}`, `_hero_jutsus(): ...`) at the end of `backend/game_data.py`, shadowing the real implementations and crashing import with `TypeError: _hero_jutsus() takes 0 positional arguments`. The stub block was removed and `_hero_jutsus(hid, name, element, rarity, role)` restored (kit builder → ascendant skill for GR+ → `_apply_rarity_mastery`).
