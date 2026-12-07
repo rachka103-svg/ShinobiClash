@@ -1,8 +1,9 @@
 import { useMemo, useState } from "react";
+import { AnimatePresence } from "framer-motion";
 import { toast } from "sonner";
 import {
   Heart, Sword, Shield, Wind, Star, ChevronsUp, Gem, Coins, Sparkles, Check,
-  Scroll, Zap, Loader2, ArrowRight, Anvil, Plus, Maximize2, Minimize2,
+  Scroll, Zap, Loader2, ArrowRight, Anvil, Plus, Maximize2, Minimize2, RotateCcw, X,
 } from "lucide-react";
 import { Dialog, DialogContent, DialogTitle, DialogDescription } from "@/components/ui/dialog";
 import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs";
@@ -11,12 +12,16 @@ import { rarityFrame, GOLD } from "@/lib/theme";
 import { DecoCorners } from "@/components/RarityFx";
 import { RarityBadge } from "@/components/RarityBadge";
 import { ItemIcon } from "@/components/ItemIcon";
+import CrystalPickerModal from "@/components/CrystalPickerModal";
+import TransformOverlay from "@/components/TransformOverlay";
 import { useAuth } from "@/context/AuthContext";
 import { useGame } from "@/context/GameContext";
 import api, { formatApiErrorDetail } from "@/lib/api";
 
+const CRYSTAL_STAT_LABEL = { hp: "HP", atk: "ATK", def: "DEF", spd: "SPD" };
+
 const Stat = ({ icon: Icon, label, value, color }) => (
-  <div className="flex flex-col items-center gap-1 flex-1 min-w-0 py-1">
+  <div className="flex flex-col items-center gap-1 min-w-0 py-1">
     <Icon className="w-4 h-4 sm:w-5 sm:h-5" style={{ color }} />
     <span className="font-display text-xl sm:text-2xl text-ink leading-none">{value}</span>
     <span className="text-[10px] uppercase tracking-widest text-slate-500">{label}</span>
@@ -43,16 +48,38 @@ export default function HeroDetailModal({
   open, onClose, template, instance = null, owned = false, obtain = null, progression = null, squad = null,
 }) {
   const { user, setUser } = useAuth();
-  const { gearConfig, items, expTomeGoldCost } = useGame();
+  const { gearConfig, items, expTomeGoldCost, reforgeModifiers, reforgeMaxPerJutsu } = useGame();
   const [tab, setTab] = useState("train");
   const [qty, setQty] = useState(1);
   const [gearSlot, setGearSlot] = useState(null);
+  const [pickerGear, setPickerGear] = useState(null);
   const [busyLocal, setBusyLocal] = useState(false);
   const [immersive, setImmersive] = useState(false);
+  const [showRevertConfirm, setShowRevertConfirm] = useState(false);
+  const [transformFx, setTransformFx] = useState(null); // { oldRarity, newRarity } during transform sequence
+  const [evoMethod, setEvoMethod] = useState("shards");
+  const [selectedFodder, setSelectedFodder] = useState([]);
+  const teamIds = new Set(user?.team || []);
+  const fodderCandidates = useMemo(() => {
+    if (!instance || !template?.element) return [];
+    return (user?.ninjas || [])
+      .filter((h) => h.instance_id !== instance.instance_id)
+      .filter((h) => h.element === template.element)
+      .filter((h) => ["R", "SR", "SSR"].includes(h.evolved_rarity || h.rarity))
+      .filter((h) => !h.locked && !h.favorite && !h.is_favorite && !teamIds.has(h.instance_id))
+      .sort((a, b) => {
+        const rank = { R: 1, SR: 2, SSR: 3 };
+        const ar = rank[a.evolved_rarity || a.rarity] || 9;
+        const br = rank[b.evolved_rarity || b.rarity] || 9;
+        return ar - br || (a.stars || 1) - (b.stars || 1);
+      });
+  }, [user?.ninjas, user?.team, instance?.instance_id, template?.element]);
 
   if (!template) return null;
-  const rarity = RARITY[template.rarity] || RARITY.R;
-  const frame = rarityFrame(template.rarity);
+ const effectiveRarity = instance?.evolved_rarity || instance?.rarity || template.rarity;
+
+const rarity = RARITY[effectiveRarity] || RARITY.R;
+const frame = rarityFrame(effectiveRarity);
   const element = ELEMENT[template.element] || {};
   const stats = instance?.stats || template.base_stats;
   const expPct = instance && instance.exp_to_next ? Math.min(100, (instance.exp / instance.exp_to_next) * 100) : 0;
@@ -60,18 +87,63 @@ export default function HeroDetailModal({
   // ---------- Evolution derived state ----------
   const shardsOwned = instance ? (user?.hero_shards?.[instance.template_id] || 0) : 0;
   const evoCost = instance?.evolution_cost || null;
+  const evoFodderCost = instance?.evolution_fodder_cost || null;
   const inv = user?.inventory || {};
-  const evoAffordable = evoCost &&
-    shardsOwned >= evoCost.shards &&
-    (user?.ryo || 0) >= evoCost.ryo &&
-    Object.entries(evoCost.items || {}).every(([iid, q]) => (inv[iid] || 0) >= q);
+  const fodderValue = (h) => ({ R: 1, SR: 2, SSR: 4 }[h.evolved_rarity || h.rarity] || 0) * Math.max(1, h.stars || 1);
+  const selectedFodderHeroes = fodderCandidates.filter((h) => selectedFodder.includes(h.instance_id));
+  const selectedFodderValue = selectedFodderHeroes.reduce((sum, h) => sum + fodderValue(h), 0);
+  const sharedAffordable = evoCost && (user?.ryo || 0) >= evoCost.ryo && Object.entries(evoCost.items || {}).every(([iid, q]) => (inv[iid] || 0) >= q);
+  const evoAffordable = evoCost && (evoMethod === "shards"
+    ? shardsOwned >= evoCost.shards && sharedAffordable
+    : selectedFodderValue >= (evoFodderCost?.value || Infinity) && sharedAffordable);
+
+  const toggleFodder = (id) => {
+    setSelectedFodder((prev) => prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]);
+  };
+  const autoSelectFodder = () => {
+    const need = evoFodderCost?.value || 0;
+    let total = 0;
+    const ids = [];
+    for (const h of fodderCandidates) {
+      if (total >= need) break;
+      ids.push(h.instance_id);
+      total += fodderValue(h);
+    }
+    setSelectedFodder(ids);
+  };
 
   const doEvolve = async () => {
     setBusyLocal(true);
     try {
-      const { data } = await api.post("/game/hero/evolve", { instance_id: instance.instance_id });
+      const { data } = await api.post("/game/hero/evolve", {
+        instance_id: instance.instance_id,
+        method: evoMethod,
+        fodder_ids: evoMethod === "fodder" ? selectedFodder : [],
+      });
       setUser(data.profile);
       toast.success(`Evolved to ${data.stars}\u2605! Permanent stat surge unlocked.`);
+    } catch (err) {
+      toast.error(formatApiErrorDetail(err.response?.data?.detail) || err.message);
+    } finally { setBusyLocal(false); }
+  };
+
+  // ---------- Transformation (Rarity Ascension) derived state ----------
+  const ascTarget = instance?.ascension_target || instance?.transcendence_target || null;
+  const ascCost = instance?.ascension_cost || instance?.transcendence_cost || null;
+  const canTransform = instance?.can_ascend_rarity || false;
+  const ascAffordable = ascCost && canTransform &&
+    shardsOwned >= ascCost.shards &&
+    (user?.ryo || 0) >= ascCost.ryo &&
+    Object.entries(ascCost.items || {}).every(([iid, q]) => (inv[iid] || 0) >= q);
+
+  const doTranscend = async () => {
+    setBusyLocal(true);
+    try {
+      const { data } = await api.post("/game/hero/transcend", { instance_id: instance.instance_id });
+      setUser(data.profile);
+      // Trigger the cinematic transformation overlay
+      setTransformFx({ oldRarity: data.prev_rarity, newRarity: data.new_rarity });
+      toast.success(`Transformed to ${data.new_rarity}! New star capacity unlocked.`);
     } catch (err) {
       toast.error(formatApiErrorDetail(err.response?.data?.detail) || err.message);
     } finally { setBusyLocal(false); }
@@ -93,6 +165,40 @@ export default function HeroDetailModal({
     } finally { setBusyLocal(false); }
   };
 
+  // ---------- Reforge derived state ----------
+  const reforgeMods = reforgeModifiers || {};
+  const maxPerJutsu = reforgeMaxPerJutsu || 2;
+  const instReforge = instance?.reforge || {};
+  const reforgeNextCost = instance?.reforge_next_cost || null;
+  const reforgeAffordable = reforgeNextCost && shardsOwned >= reforgeNextCost.shards && (user?.ryo || 0) >= reforgeNextCost.ryo;
+  const activeJutsus = (template.jutsus || []).filter((j) => ["attack", "aoe", "heal"].includes(j.type));
+
+  const doReforge = async (jutsuId, modId) => {
+    setBusyLocal(true);
+    try {
+      const { data } = await api.post("/game/hero/reforge", { instance_id: instance.instance_id, jutsu_id: jutsuId, modifier_id: modId });
+      setUser(data.profile);
+      toast.success(`${reforgeMods[modId]?.name || "Reforge"} applied!`);
+    } catch (err) {
+      toast.error(formatApiErrorDetail(err.response?.data?.detail) || err.message);
+    } finally { setBusyLocal(false); }
+  };
+
+  // ---------- Revert to base ----------
+  const isAtBase = instance?.level === 1 && (instance?.exp || 0) === 0 && (instance?.ascension || 0) === 0 && (instance?.stars || 1) === 1 && (instance?.skill_rank || 1) === 1 && !Object.keys(instance?.reforge || {}).length;
+
+  const doRevert = async () => {
+    setBusyLocal(true);
+    try {
+      const { data } = await api.post("/game/hero/revert", { instance_id: instance.instance_id });
+      setUser(data.profile);
+      toast.success("Hero reverted to Lv.1 — all materials refunded!");
+      setShowRevertConfirm(false);
+    } catch (err) {
+      toast.error(formatApiErrorDetail(err.response?.data?.detail) || err.message);
+    } finally { setBusyLocal(false); }
+  };
+
   // ---------- Gear derived state ----------
   const allGear = user?.gear || [];
   const equippedBySlot = {};
@@ -102,6 +208,21 @@ export default function HeroDetailModal({
   const sets = gearConfig?.sets || {};
   const setCounts = {};
   Object.values(equippedBySlot).forEach((g) => { setCounts[g.set_id] = (setCounts[g.set_id] || 0) + 1; });
+
+  // ---------- Crystal socket state (one crystal per equipped gear piece) ----------
+  const crystals = user?.crystals || [];
+  const crystalsByGear = Object.fromEntries(crystals.filter((c) => c.socketed_in).map((c) => [c.socketed_in, c]));
+  const equippedGearList = Object.values(equippedBySlot);
+  const removeCrystal = async (crystalId) => {
+    setBusyLocal(true);
+    try {
+      const { data } = await api.post("/game/crystal/unequip", { crystal_id: crystalId });
+      setUser(data.profile);
+      toast.success("Crystal removed");
+    } catch (err) {
+      toast.error(formatApiErrorDetail(err.response?.data?.detail) || err.message);
+    } finally { setBusyLocal(false); }
+  };
 
   const equipGear = async (gearId) => {
     setBusyLocal(true);
@@ -130,6 +251,7 @@ export default function HeroDetailModal({
   const closeAll = () => { setImmersive(false); onClose(); };
 
   return (
+    <>
     <Dialog open={open} onOpenChange={(o) => !o && closeAll()}>
       <DialogContent
         data-testid="hero-detail-modal"
@@ -138,6 +260,20 @@ export default function HeroDetailModal({
       >
         <DialogTitle className="sr-only">{template.name}</DialogTitle>
         <DialogDescription className="sr-only">Details for {template.name}</DialogDescription>
+
+        {/* ---- Transformation cinematic overlay ---- */}
+        <AnimatePresence>
+          {transformFx && (
+            <TransformOverlay
+              key="transform-fx"
+              oldRarity={transformFx.oldRarity}
+              newRarity={transformFx.newRarity}
+              portrait={template.portrait}
+              heroName={template.name}
+              onComplete={() => setTransformFx(null)}
+            />
+          )}
+        </AnimatePresence>
 
         {immersive ? (
           /* ---------- Immersive: art-only, info hidden ---------- */
@@ -165,9 +301,6 @@ export default function HeroDetailModal({
             <div className="absolute inset-x-0 bottom-0 z-10 p-5 sm:p-7">
               <div className="flex items-center gap-2 mb-2">
                 <span className="text-xs font-semibold px-2.5 py-1 rounded-md bg-white/15 text-white">{template.role}</span>
-                {instance && (
-                  <span className="ml-auto font-display text-lg text-amber-300 flex items-center gap-1"><Zap className="w-4 h-4" />{instance.power} PWR</span>
-                )}
               </div>
               <h2 className="font-display text-4xl sm:text-6xl tracking-wide text-white leading-none">{template.name}</h2>
               {template.title && <p className="text-sm sm:text-base text-chakra italic mt-1.5">{template.title}</p>}
@@ -186,7 +319,7 @@ export default function HeroDetailModal({
           <div className="absolute inset-x-0 top-0 h-28 pointer-events-none" style={{ background: `linear-gradient(to bottom, ${element.color}40, transparent)` }} />
           <div className="absolute inset-0 bg-gradient-to-t from-[#FFFFFF] via-transparent to-transparent pointer-events-none" />
           {frame.useGold && <div className="gold-pinstripe absolute top-0 inset-x-0 z-10" />}
-          {frame.cornerLevel >= 2 && <DecoCorners rarity={template.rarity} size={22} />}
+          {frame.cornerLevel >= 2 && <DecoCorners rarity={effectiveRarity} size={22} />}
           {owned && (
             <span className="absolute top-4 left-4 z-10 flex items-center gap-1 px-2.5 py-1 rounded-md bg-emerald-500/90 text-ink text-xs font-bold" data-testid="detail-owned-badge">
               <Check className="w-3.5 h-3.5" /> OWNED
@@ -208,7 +341,7 @@ export default function HeroDetailModal({
         </div>
 
         {/* ---------- Profile content ---------- */}
-        <div className="p-5 sm:p-7">
+        <div className="p-4 sm:p-7 overflow-x-hidden min-w-0">
           <div className="flex items-center gap-2 mb-2">
             <span className="text-xs font-semibold px-2.5 py-1 rounded-md bg-black/[0.06] text-slate-700">{template.role}</span>
             {instance && (
@@ -236,7 +369,7 @@ export default function HeroDetailModal({
 
           {/* Stats */}
           <div className="glass-panel mt-5 p-3 sm:p-4">
-            <div className="flex items-stretch divide-x divide-white/10 relative z-10">
+            <div className="grid grid-cols-4 divide-x divide-white/10">
               <Stat icon={Heart} label="HP" value={stats.hp} color="#FF1744" />
               <Stat icon={Sword} label="ATK" value={stats.atk} color="#FF5722" />
               <Stat icon={Shield} label="DEF" value={stats.def} color="#29B6F6" />
@@ -245,17 +378,18 @@ export default function HeroDetailModal({
           </div>
 
           {progression && instance ? (
-            <Tabs value={tab} onValueChange={setTab} className="mt-6" data-testid="hero-detail-tabs">
+            <Tabs value={tab} onValueChange={setTab} className="mt-6 min-w-0" data-testid="hero-detail-tabs">
               <TabsList className="grid grid-cols-4 w-full bg-black/[0.04] border border-black/10 rounded-xl h-11">
-                <TabsTrigger value="train" data-testid="hero-train-tab" className="font-display tracking-wider text-sm data-[state=active]:bg-chakra/15 data-[state=active]:text-chakra rounded-lg">TRAIN</TabsTrigger>
-                <TabsTrigger value="evolve" data-testid="hero-evolve-tab" className="font-display tracking-wider text-sm data-[state=active]:bg-amber-400/15 data-[state=active]:text-amber-300 rounded-lg">EVOLVE</TabsTrigger>
-                <TabsTrigger value="skills" data-testid="hero-skills-tab" className="font-display tracking-wider text-sm data-[state=active]:bg-jutsu/15 data-[state=active]:text-jutsu rounded-lg">SKILLS</TabsTrigger>
-                <TabsTrigger value="gear" data-testid="hero-gear-tab" className="font-display tracking-wider text-sm data-[state=active]:bg-fox/15 data-[state=active]:text-fox rounded-lg">GEAR</TabsTrigger>
+                <TabsTrigger value="train" data-testid="hero-train-tab" className="font-display tracking-wider text-xs sm:text-sm data-[state=active]:bg-chakra/15 data-[state=active]:text-chakra rounded-lg">TRAIN</TabsTrigger>
+                <TabsTrigger value="evolve" data-testid="hero-evolve-tab" className="font-display tracking-wider text-xs sm:text-sm data-[state=active]:bg-amber-400/15 data-[state=active]:text-amber-300 rounded-lg">EVOLVE</TabsTrigger>
+                <TabsTrigger value="skills" data-testid="hero-skills-tab" className="font-display tracking-wider text-xs sm:text-sm data-[state=active]:bg-jutsu/15 data-[state=active]:text-jutsu rounded-lg">SKILLS</TabsTrigger>
+                <TabsTrigger value="gear" data-testid="hero-gear-tab" className="font-display tracking-wider text-xs sm:text-sm data-[state=active]:bg-fox/15 data-[state=active]:text-fox rounded-lg">GEAR</TabsTrigger>
               </TabsList>
 
               {/* ================= TRAIN ================= */}
-              <TabsContent value="train" className="mt-4" data-testid="hero-progression-section">
-                <div className="flex items-center justify-between mb-1.5">
+              <TabsContent value="train" className="mt-4 w-full min-w-0" data-testid="hero-progression-section">
+                <div className="rounded-xl bg-black/[0.04] border border-black/10 p-3 mb-4 overflow-hidden">
+                <div className="flex items-center justify-between mb-2">
                   <span className="font-display text-xl text-ink">Lv.{instance.level}<span className="text-slate-500 text-sm">/{instance.level_cap}</span></span>
                   <div className="flex gap-0.5" data-testid="ascension-stars">
                     {Array.from({ length: instance.ascension_max }).map((_, i) => (
@@ -267,11 +401,13 @@ export default function HeroDetailModal({
                   <span>EXP</span>
                   <span data-testid="hero-exp-label">{progression.atCap ? "MAX — ascend to continue" : `${instance.exp} / ${instance.exp_to_next}`}</span>
                 </div>
-                <div className="h-2 rounded bg-black/50 overflow-hidden mb-4">
+                <div className="h-2 rounded bg-black/50 overflow-hidden">
                   <div className="h-full rounded" style={{ width: `${expPct}%`, background: "linear-gradient(90deg,#00E5FF,#76FF03)" }} />
                 </div>
+                </div>
 
-                <div className="flex items-center justify-between mb-2">
+                <div className="rounded-xl bg-black/[0.04] border border-black/10 p-3 overflow-hidden">
+                <div className="flex items-center justify-between mb-3 flex-wrap gap-2">
                   <p className="text-xs uppercase tracking-widest text-slate-500">Train with EXP Tomes</p>
                   <div className="flex gap-1" data-testid="train-qty-selector">
                     {[1, 5, 25].map((q) => (
@@ -279,14 +415,14 @@ export default function HeroDetailModal({
                         key={q}
                         onClick={() => setQty(q)}
                         data-testid={`train-qty-${q}`}
-                        className={`px-2.5 py-1 rounded-md text-[11px] font-bold transition-colors ${qty === q ? "bg-chakra/20 text-chakra border border-chakra/40" : "text-slate-500 border border-black/10"}`}
+                        className={`px-2 sm:px-2.5 py-1 rounded-md text-[11px] font-bold transition-colors ${qty === q ? "bg-chakra/20 text-chakra border border-chakra/40" : "text-slate-500 border border-black/10"}`}
                       >
                         x{q}
                       </button>
                     ))}
                   </div>
                 </div>
-                <div className="grid grid-cols-3 gap-2 mb-1">
+                <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 mb-2 w-full min-w-0 overflow-hidden">
                   {["exp_tome_minor", "exp_tome_greater", "exp_tome_ancient"].map((tid) => {
                     const count = inv[tid] || 0;
                     const meta = items[tid];
@@ -308,14 +444,15 @@ export default function HeroDetailModal({
                     );
                   })}
                 </div>
-                <p className="text-[10px] text-slate-500 mb-4">Training consumes tomes + Ryo. Farm both in the Resource Dungeons.</p>
+                <p className="text-[10px] text-slate-500">Training consumes tomes + Ryo. Farm both in the Resource Dungeons.</p>
+                </div>
 
                 {!progression.fullyAscended ? (
                   <button
                     onClick={progression.onAscend}
                     disabled={busy || !progression.canAscend}
                     data-testid="ascend-button"
-                    className="w-full py-3 mb-1 rounded-xl font-display text-base sm:text-lg tracking-wide bg-amber-400 text-[#05050A] hover:bg-amber-300 transition-colors disabled:opacity-50 flex items-center justify-center gap-2 flex-wrap"
+                    className="w-full py-3 mt-4 mb-2 rounded-xl font-display text-base sm:text-lg tracking-wide bg-amber-400 text-[#05050A] hover:bg-amber-300 transition-colors disabled:opacity-50 flex items-center justify-center gap-2 flex-wrap"
                   >
                     {busy ? <Loader2 className="w-5 h-5 animate-spin" /> : <ChevronsUp className="w-5 h-5" />}
                     {progression.atCap ? "ASCEND" : "REACH LV.CAP TO ASCEND"}
@@ -327,8 +464,42 @@ export default function HeroDetailModal({
                     )}
                   </button>
                 ) : (
-                  <div className="w-full py-3 mb-1 rounded-xl text-center font-display text-base tracking-wide text-amber-300 bg-amber-400/10 flex items-center justify-center gap-2" data-testid="fully-ascended-label">
+                  <div className="w-full py-3 mt-4 mb-2 rounded-xl text-center font-display text-base tracking-wide text-amber-300 bg-amber-400/10 flex items-center justify-center gap-2" data-testid="fully-ascended-label">
                     <Sparkles className="w-4 h-4" /> FULLY ASCENDED
+                  </div>
+                )}
+
+                {/* Revert to base — refunds all invested materials */}
+                {!isAtBase && !showRevertConfirm && (
+                  <button
+                    onClick={() => setShowRevertConfirm(true)}
+                    disabled={busy}
+                    data-testid="revert-button"
+                    className="w-full py-2.5 mt-2 rounded-xl font-display text-sm tracking-wide text-fox border border-fox/30 bg-fox/5 hover:bg-fox/10 transition-colors disabled:opacity-40 flex items-center justify-center gap-2"
+                  >
+                    <RotateCcw className="w-4 h-4" /> REVERT TO BASE
+                  </button>
+                )}
+                {showRevertConfirm && (
+                  <div className="mt-2 rounded-xl border border-fox/30 bg-fox/5 p-3" data-testid="revert-confirm">
+                    <p className="text-xs text-slate-600 mb-3 text-center">Reset to Lv.1 and refund all EXP tomes, Ryo, shards, ascension crystals &amp; materials?</p>
+                    <div className="flex gap-2">
+                      <button
+                        onClick={doRevert}
+                        disabled={busy}
+                        data-testid="revert-confirm-yes"
+                        className="flex-1 py-2.5 rounded-xl font-display text-sm tracking-wide bg-fox text-white hover:opacity-90 transition-opacity disabled:opacity-40 flex items-center justify-center gap-2"
+                      >
+                        {busy ? <Loader2 className="w-4 h-4 animate-spin" /> : <RotateCcw className="w-4 h-4" />} CONFIRM REVERT
+                      </button>
+                      <button
+                        onClick={() => setShowRevertConfirm(false)}
+                        disabled={busy}
+                        className="flex-1 py-2.5 rounded-xl font-display text-sm tracking-wide text-slate-600 border border-black/10 hover:bg-black/5 transition-colors disabled:opacity-40"
+                      >
+                        CANCEL
+                      </button>
+                    </div>
                   </div>
                 )}
               </TabsContent>
@@ -350,45 +521,159 @@ export default function HeroDetailModal({
 
                 {evoCost ? (
                   <>
-                    <div className="space-y-2 mb-4" data-testid="evolve-cost-list">
-                      <CostRow
-                        icon={<Star className="w-4 h-4 text-amber-300" />}
-                        label={`${template.name} Shards`}
-                        have={shardsOwned} need={evoCost.shards}
-                        testid="evolve-cost-shards"
-                      />
-                      <CostRow
-                        icon={<Coins className="w-4 h-4 text-amber-400" />}
-                        label="Ryo"
-                        have={user?.ryo || 0} need={evoCost.ryo}
-                        testid="evolve-cost-ryo"
-                      />
-                      {Object.entries(evoCost.items || {}).map(([iid, q]) => (
-                        <CostRow
-                          key={iid}
-                          icon={<ItemIcon icon={items[iid]?.icon} className="w-4 h-4" style={{ color: items[iid]?.color }} />}
-                          label={items[iid]?.name || iid}
-                          have={inv[iid] || 0} need={q}
-                          testid={`evolve-cost-${iid}`}
-                        />
-                      ))}
+                    <div className="grid grid-cols-2 gap-2 mb-4" data-testid="evolution-method-selector">
+                      <button
+                        type="button"
+                        onClick={() => { setEvoMethod("shards"); setSelectedFodder([]); }}
+                        className={`rounded-xl border p-3 text-left transition-colors ${evoMethod === "shards" ? "border-amber-400/60 bg-amber-400/10" : "border-black/10 bg-black/[0.04]"}`}
+                        data-testid="evolution-method-shards"
+                      >
+                        <div className="font-display text-sm text-ink">HERO SHARDS</div>
+                        <div className="text-[10px] text-slate-500 mt-1">Use {template.name} shards</div>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setEvoMethod("fodder")}
+                        className={`rounded-xl border p-3 text-left transition-colors ${evoMethod === "fodder" ? "border-jutsu/60 bg-jutsu/10" : "border-black/10 bg-black/[0.04]"}`}
+                        data-testid="evolution-method-fodder"
+                      >
+                        <div className="font-display text-sm text-ink">ELEMENTAL FODDER</div>
+                        <div className="text-[10px] text-slate-500 mt-1">Use {template.element} heroes</div>
+                      </button>
                     </div>
-                    <button
-                      onClick={doEvolve}
-                      disabled={busy || !evoAffordable}
-                      data-testid="hero-evolve-confirm-button"
-                      className="w-full py-3 rounded-xl font-display text-lg tracking-wide bg-gradient-to-r from-amber-400 to-amber-300 text-[#05050A] hover:from-amber-300 hover:to-amber-200 transition-colors disabled:opacity-40 flex items-center justify-center gap-2"
-                    >
+
+                    {evoMethod === "shards" ? (
+                      <div className="space-y-2 mb-4" data-testid="evolve-cost-list">
+                        <CostRow icon={<Star className="w-4 h-4 text-amber-300" />} label={`${template.name} Shards`} have={shardsOwned} need={evoCost.shards} testid="evolve-cost-shards" />
+                        <CostRow icon={<Coins className="w-4 h-4 text-amber-400" />} label="Ryo" have={user?.ryo || 0} need={evoCost.ryo} testid="evolve-cost-ryo" />
+                        {Object.entries(evoCost.items || {}).map(([iid, q]) => (
+                          <CostRow key={iid} icon={<ItemIcon icon={items[iid]?.icon} className="w-4 h-4" style={{ color: items[iid]?.color }} />} label={items[iid]?.name || iid} have={inv[iid] || 0} need={q} testid={`evolve-cost-${iid}`} />
+                        ))}
+                      </div>
+                    ) : (
+                      <div className="rounded-xl bg-black/[0.04] border border-black/10 p-3 mb-4" data-testid="evolution-fodder-panel">
+                        <div className="flex items-center justify-between mb-2">
+                          <div>
+                            <p className="font-display text-sm text-ink">{template.element.toUpperCase()} FODDER</p>
+                            <p className="text-[10px] text-slate-500">Select R / SR / SSR heroes. Squad, locked and favorite heroes are protected.</p>
+                          </div>
+                          <button type="button" onClick={autoSelectFodder} className="px-2.5 py-1.5 rounded-lg text-[10px] font-bold text-jutsu border border-jutsu/30 bg-jutsu/10">AUTO SELECT</button>
+                        </div>
+                        <div className="flex items-center justify-between rounded-lg px-3 py-2 mb-2 border border-black/10 bg-black/[0.03]">
+                          <span className="text-xs text-slate-500">Material Value</span>
+                          <span className={`text-xs font-bold ${selectedFodderValue >= (evoFodderCost?.value || 0) ? "text-emerald-400" : "text-fox"}`}>{selectedFodderValue} / {evoFodderCost?.value || 0}</span>
+                        </div>
+                        <div className="grid grid-cols-4 gap-2 max-h-56 overflow-y-auto pr-1">
+                          {fodderCandidates.map((h) => {
+                            const selected = selectedFodder.includes(h.instance_id);
+                            const rr = h.evolved_rarity || h.rarity;
+                            return (
+                              <button key={h.instance_id} type="button" onClick={() => toggleFodder(h.instance_id)} className={`relative rounded-lg overflow-hidden border ${selected ? "border-amber-400 ring-1 ring-amber-400/50" : "border-black/10"} bg-black/[0.04]`}>
+                                {h.portrait ? <img src={h.portrait} alt="" className="w-full aspect-[3/4] object-cover object-top" /> : <div className="w-full aspect-[3/4] flex items-center justify-center text-xs text-slate-500">{h.name?.slice(0, 2)}</div>}
+                                <div className="px-1 py-1 text-left">
+                                  <div className="text-[8px] font-bold text-ink truncate">{h.name}</div>
+                                  <div className="text-[8px] text-slate-500">{rr} · {h.stars || 1}★ · +{fodderValue(h)}</div>
+                                </div>
+                                {selected && <Check className="absolute top-1 right-1 w-4 h-4 text-amber-300 drop-shadow" />}
+                              </button>
+                            );
+                          })}
+                        </div>
+                        {!fodderCandidates.length && <p className="text-[10px] text-slate-500 text-center py-4">No eligible {template.element} fodder heroes available.</p>}
+                        <div className="mt-2 text-[10px] text-slate-500">R = 1× star value · SR = 2× star value · SSR = 4× star value</div>
+                        <div className="mt-2"><CostRow icon={<Coins className="w-4 h-4 text-amber-400" />} label="Ryo" have={user?.ryo || 0} need={evoCost.ryo} testid="evolve-fodder-cost-ryo" />
+                        {Object.entries(evoCost.items || {}).map(([iid, q]) => <CostRow key={iid} icon={<ItemIcon icon={items[iid]?.icon} className="w-4 h-4" style={{ color: items[iid]?.color }} />} label={items[iid]?.name || iid} have={inv[iid] || 0} need={q} testid={`evolve-fodder-cost-${iid}`} />)}
+                        </div>
+                      </div>
+                    )}
+                    <button onClick={doEvolve} disabled={busy || !evoAffordable} data-testid="hero-evolve-confirm-button" className="w-full py-3 rounded-xl font-display text-lg tracking-wide bg-gradient-to-r from-amber-400 to-amber-300 text-[#05050A] hover:from-amber-300 hover:to-amber-200 transition-colors disabled:opacity-40 flex items-center justify-center gap-2">
                       {busy ? <Loader2 className="w-5 h-5 animate-spin" /> : <Star className="w-5 h-5" />}
                       EVOLVE TO {(instance.stars || 1) + 1}★
                     </button>
-                    {!evoAffordable && (
-                      <p className="text-[10px] text-slate-500 mt-2 text-center">Shards come from duplicate summons · Essences &amp; Cores from Dungeons and Fusion.</p>
-                    )}
+                    {!evoAffordable && <p className="text-[10px] text-slate-500 mt-2 text-center">Choose Hero Shards or Elemental Fodder. Ryo and progression materials are shared between both methods.</p>}
+                  </>
+                ) : ascTarget ? (
+                  <>
+                    {/* MAX EVOLUTION REACHED — show Transform option */}
+                    <div className="w-full py-3 mb-4 rounded-xl text-center bg-amber-400/10 border border-amber-400/30" data-testid="max-evolution-reached">
+                      <p className="font-display text-lg tracking-wide text-amber-300 flex items-center justify-center gap-2">
+                        <Star className="w-5 h-5" /> MAX EVOLUTION REACHED
+                      </p>
+                      <p className="text-xs text-slate-500 mt-1">
+                        This hero has reached the pinnacle of {instance.rarity || template.rarity} rarity.
+                      </p>
+                    </div>
+
+                    {/* Transform preview */}
+                    <div className="rounded-xl bg-black/[0.04] border border-black/10 p-3 mb-4" data-testid="transform-preview">
+                      <div className="flex items-center justify-center gap-2 mb-3">
+                        <span className="text-sm font-bold" style={{ color: RARITY[instance.rarity]?.color || "#FFCA28" }}>{instance.rarity || template.rarity}</span>
+                        <ArrowRight className="w-4 h-4 text-slate-500" />
+                        <span className="text-sm font-bold" style={{ color: RARITY[ascTarget]?.color || "#00E5FF" }}>{ascTarget}</span>
+                        <span className="text-xs text-slate-500">· {instance.stars_max + 1}★ max</span>
+                      </div>
+                      <p className="text-xs text-slate-500 text-center mb-3">
+                        Transforming {template.name} to {ascTarget} unlocks a new star and significantly increases base potential.
+                      </p>
+
+                      {/* Transformation costs */}
+                      <div className="space-y-2 mb-4" data-testid="transform-cost-list">
+                        <CostRow
+                          icon={<Star className="w-4 h-4 text-amber-300" />}
+                          label={`${template.name} Shards`}
+                          have={shardsOwned} need={ascCost.shards}
+                          testid="transform-cost-shards"
+                        />
+                        <CostRow
+                          icon={<Coins className="w-4 h-4 text-amber-400" />}
+                          label="Ryo"
+                          have={user?.ryo || 0} need={ascCost.ryo}
+                          testid="transform-cost-ryo"
+                        />
+                        {Object.entries(ascCost.items || {}).map(([iid, q]) => (
+                          <CostRow
+                            key={iid}
+                            icon={<ItemIcon icon={items[iid]?.icon} className="w-4 h-4" style={{ color: items[iid]?.color }} />}
+                            label={items[iid]?.name || iid}
+                            have={inv[iid] || 0} need={q}
+                            testid={`transform-cost-${iid}`}
+                          />
+                        ))}
+                      </div>
+
+                      {/* Benefits preview */}
+                      {instance.ascension_benefits?.length > 0 && (
+                        <div className="mb-4 rounded-lg bg-emerald-500/5 border border-emerald-500/20 p-2.5" data-testid="transform-benefits">
+                          <p className="text-[10px] uppercase tracking-widest text-emerald-400 mb-1.5">Transformation Benefits</p>
+                          <ul className="space-y-0.5">
+                            {instance.ascension_benefits.map((b, i) => (
+                              <li key={i} className="text-[11px] text-slate-600 flex items-center gap-1.5">
+                                <Check className="w-3 h-3 text-emerald-400 shrink-0" /> {b}
+                              </li>
+                            ))}
+                          </ul>
+                        </div>
+                      )}
+
+                      <button
+                        onClick={doTranscend}
+                        disabled={busy || !ascAffordable}
+                        data-testid="hero-transform-button"
+                        className="w-full py-3 rounded-xl font-display text-lg tracking-wide bg-gradient-to-r from-jutsu to-chakra text-[#05050A] hover:opacity-90 transition-opacity disabled:opacity-40 flex items-center justify-center gap-2"
+                      >
+                        {busy ? <Loader2 className="w-5 h-5 animate-spin" /> : <Sparkles className="w-5 h-5" />}
+                        ⭐ TRANSFORM TO {ascTarget}
+                      </button>
+                      {!ascAffordable && (
+                        <p className="text-[10px] text-slate-500 mt-2 text-center">
+                          Reach {instance.stars_max}★ max evolution and gather the required materials to transform.
+                        </p>
+                      )}
+                    </div>
                   </>
                 ) : (
                   <div className="w-full py-3 rounded-xl text-center font-display text-base tracking-wide text-amber-300 bg-amber-400/10 flex items-center justify-center gap-2" data-testid="fully-evolved-label">
-                    <Star className="w-4 h-4" /> FULLY EVOLVED — 6★
+                    <Star className="w-4 h-4" /> FULLY EVOLVED — {instance.stars_max || 6}★
                   </div>
                 )}
               </TabsContent>
@@ -443,6 +728,76 @@ export default function HeroDetailModal({
                         <Sparkles className="w-4 h-4" /> SKILLS MASTERED — RANK {skill.rank_max}
                       </div>
                     )}
+
+                    {/* ---------- REFORGE ---------- */}
+                    <div className="rounded-xl border p-3 mt-4" style={{ borderColor: "rgba(255,202,40,0.3)", background: "rgba(255,202,40,0.04)" }} data-testid="hero-reforge-panel">
+                      <div className="flex items-center gap-2 mb-1">
+                        <Anvil className="w-4 h-4 text-amber-300" />
+                        <p className="font-display text-lg tracking-wide text-ink">REFORGE</p>
+                        <span className="ml-auto text-[10px] text-slate-500">Refine jutsus with hero shards</span>
+                      </div>
+                      <p className="text-[11px] text-slate-500 mb-3 leading-snug">Spend {template.name} shards to permanently add combat modifiers — burn, stun, extra damage and more — to a jutsu.</p>
+
+                      <div className="space-y-2.5">
+                        {activeJutsus.map((j) => {
+                          const applied = instReforge[j.id] || [];
+                          const atCap = applied.length >= maxPerJutsu;
+                          return (
+                            <div key={j.id} className="rounded-lg bg-black/[0.04] border border-black/10 p-2.5">
+                              <div className="flex items-center gap-2 mb-1.5">
+                                <span className="text-xs font-bold text-ink truncate flex-1">{j.name}</span>
+                                {applied.length > 0 && (
+                                  <div className="flex flex-wrap gap-1">
+                                    {applied.map((mid) => (
+                                      <span key={mid} className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-amber-400/20 text-amber-300 border border-amber-400/30">
+                                        {reforgeMods[mid]?.name || mid}
+                                      </span>
+                                    ))}
+                                  </div>
+                                )}
+                              </div>
+                              {!atCap && reforgeNextCost && (
+                                <div className="flex flex-wrap gap-1">
+                                  {Object.values(reforgeMods).map((m) => {
+                                    const has = applied.includes(m.id);
+                                    return (
+                                      <button
+                                        key={m.id}
+                                        onClick={() => doReforge(j.id, m.id)}
+                                        disabled={busy || has || !reforgeAffordable}
+                                        title={m.desc}
+                                        data-testid={`reforge-${j.id}-${m.id}`}
+                                        className="text-[10px] px-2 py-1 rounded-md border transition-colors disabled:opacity-40"
+                                        style={{
+                                          color: has ? "#64748b" : "#FFCA28",
+                                          borderColor: has ? "rgba(255,255,255,0.1)" : "rgba(255,202,40,0.35)",
+                                          background: has ? "transparent" : "rgba(255,202,40,0.08)",
+                                        }}
+                                      >
+                                        {has ? "✓ " : "+ "}{m.name.replace(" Reforge", "")}
+                                      </button>
+                                    );
+                                  })}
+                                </div>
+                              )}
+                              {atCap && <p className="text-[10px] text-slate-500">Reforge slots full.</p>}
+                            </div>
+                          );
+                        })}
+                      </div>
+
+                      {reforgeNextCost && (
+                        <div className="flex items-center gap-3 mt-3 pt-2 border-t border-black/10">
+                          <span className="text-[10px] uppercase tracking-widest text-slate-500">Next Reforge</span>
+                          <span className="flex items-center gap-1 text-[11px] font-bold" style={{ color: shardsOwned >= reforgeNextCost.shards ? "#FFCA28" : "#FF5722" }}>
+                            <Star className="w-3 h-3" />{shardsOwned}/{reforgeNextCost.shards}
+                          </span>
+                          <span className="flex items-center gap-1 text-[11px] font-bold" style={{ color: (user?.ryo || 0) >= reforgeNextCost.ryo ? "#FFCA28" : "#FF5722" }}>
+                            <Coins className="w-3 h-3" />{(user?.ryo || 0)}/{reforgeNextCost.ryo}
+                          </span>
+                        </div>
+                      )}
+                    </div>
                   </>
                 ) : (
                   <p className="text-center text-slate-500 py-8 text-sm">Skills unlock once you own this hero.</p>
@@ -512,6 +867,36 @@ export default function HeroDetailModal({
                   </div>
                 )}
 
+                {/* Crystal sockets — one per equipped gear piece */}
+                {equippedGearList.length > 0 && (
+                  <div className="mb-3" data-testid="hero-crystal-sockets">
+                    <p className="text-xs uppercase tracking-widest text-slate-500 mb-2 flex items-center gap-1"><Gem className="w-3 h-3 text-jutsu" /> Crystal Sockets</p>
+                    <div className="space-y-1.5">
+                      {equippedGearList.map((g) => {
+                        const crystal = crystalsByGear[g.gear_id];
+                        return (
+                          <div key={g.gear_id} className="flex items-center gap-2 p-2 rounded-lg bg-black/[0.04] border border-black/10">
+                            <ItemIcon icon={slotMeta[g.slot]?.icon} className="w-4 h-4 shrink-0 text-slate-500" />
+                            <span className="text-[10px] uppercase tracking-widest text-slate-500 w-16 shrink-0">{slotMeta[g.slot]?.name || g.slot}</span>
+                            {crystal ? (
+                              <>
+                                <span className="w-2 h-2 rounded-full shrink-0" style={{ background: crystal.tier_color }} />
+                                <span className="text-xs font-bold flex-1 min-w-0 truncate" style={{ color: crystal.tier_color }}>{crystal.tier_name} · {CRYSTAL_STAT_LABEL[crystal.main_stat]} +{crystal.main_value}</span>
+                                <button onClick={() => removeCrystal(crystal.crystal_id)} disabled={busy} data-testid={`hero-crystal-remove-${g.gear_id}`} className="shrink-0 text-fox hover:text-fox/70 disabled:opacity-40" title="Remove crystal"><X className="w-3.5 h-3.5" /></button>
+                              </>
+                            ) : (
+                              <>
+                                <span className="text-xs text-slate-500 flex-1">Empty socket</span>
+                                <button onClick={() => setPickerGear(g)} disabled={busy} data-testid={`hero-crystal-socket-${g.gear_id}`} className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-bold bg-jutsu/15 text-jutsu border border-jutsu/40 hover:bg-jutsu/25 transition-colors disabled:opacity-40"><Plus className="w-3 h-3" /> Crystal</button>
+                              </>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
                 {/* Slot inventory */}
                 {gearSlot && (
                   <div className="rounded-xl bg-black/30 border border-black/10 p-2 max-h-56 overflow-y-auto space-y-1.5" data-testid="hero-gear-inventory">
@@ -575,7 +960,11 @@ export default function HeroDetailModal({
                 <div className="flex-1 min-w-0">
                   <div className="flex items-center gap-2">
                     <span className="font-semibold text-ink text-sm">{j.name}</span>
-                    {j.chakra_cost > 0 ? <span className="text-[10px] font-bold text-chakra">{j.chakra_cost} CK</span> : <span className="text-[10px] text-slate-500">Basic</span>}
+                    {j.signature && <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-jutsu/15 text-jutsu border border-jutsu/30">SIGNATURE</span>}
+                    {j.ascendant && <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-amber-400/15 text-amber-300 border border-amber-400/30">ASCENDANT</span>}
+                    {j.type === "passive" ? <span className="text-[10px] text-slate-500">Passive</span>
+                      : j.chakra_cost > 0 ? <span className="text-[10px] font-bold text-chakra">{j.chakra_cost} CK</span>
+                      : <span className="text-[10px] text-slate-500">Basic</span>}
                   </div>
                   <p className="text-xs text-slate-500 mt-0.5">{j.description}</p>
                 </div>
@@ -587,6 +976,8 @@ export default function HeroDetailModal({
         )}
       </DialogContent>
     </Dialog>
+    <CrystalPickerModal open={!!pickerGear} onClose={() => setPickerGear(null)} gearId={pickerGear?.gear_id} gearName={pickerGear ? `${slotMeta[pickerGear.slot]?.name || pickerGear.slot}` : null} />
+    </>
   );
 }
 

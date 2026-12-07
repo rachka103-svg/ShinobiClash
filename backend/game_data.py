@@ -2,6 +2,7 @@
 
 import random
 from typing import Optional
+import hero_skills
 
 # Element advantage ring + dark/light pair.
 ELEMENT_ADVANTAGE = {
@@ -20,7 +21,9 @@ ELEMENT_ADVANTAGE = {
 # right team; higher tiers are generally stronger but never make the rest
 # of the roster obsolete. Team building — not raw rarity — is the objective.
 # ---------------------------------------------------------------------------
-RARITY_ORDER = {"N": 0, "R": 1, "SR": 2, "SSR": 3, "UR": 4, "GR": 5, "LR": 6, "MYTHIC": 7}
+RARITY_ORDER = {"N": 0, "R": 1, "SR": 2, "SSR": 3, "UR": 4, "LR": 5, "GR": 6, "MYTHIC": 7}
+# NOTE: LR (5) now sits BELOW GR (6) — GR is the ascension pinnacle. This
+# ordering is what stat scaling, summon weights and skill mastery all follow.
 RARITY_TIERS = {k: v + 1 for k, v in RARITY_ORDER.items()}
 ASCENSION_MAX = {"N": 16, "R": 16, "SR": 16, "SSR": 16, "UR": 16, "GR": 16, "LR": 16, "MYTHIC": 16}
 
@@ -208,15 +211,19 @@ NINJA_CATALOG = []
 # Legendary Heroes — adapted from world mythology, redesigned as anime-styled
 # fighters and merged into the playable roster.
 # ---------------------------------------------------------------------------
+# Wide progressive gaps: each tier is ~1.55x the previous, so it takes
+# 3-4 evolutions (stars) of a lower rarity to match the BASE of the next.
+# STAR_BONUS_PER_STAR = 0.18 → star 4 (3 evolutions) = 1.54x base, which
+# roughly equals the next tier's base — exactly the intended feel.
 RARITY_BASE = {
-    "N":      {"hp": 700,  "atk": 100, "def": 50,  "spd": 90,  "chakra": 100, "crit_rate": 5,  "crit_damage": 140, "accuracy": 85, "resistance": 5},
-    "R":      {"hp": 800,  "atk": 115, "def": 60,  "spd": 95,  "chakra": 100, "crit_rate": 6,  "crit_damage": 145, "accuracy": 87, "resistance": 7},
-    "SR":     {"hp": 980,  "atk": 150, "def": 78,  "spd": 105, "chakra": 110, "crit_rate": 8,  "crit_damage": 155, "accuracy": 89, "resistance": 10},
-    "SSR":    {"hp": 1080, "atk": 188, "def": 85,  "spd": 125, "chakra": 120, "crit_rate": 10, "crit_damage": 165, "accuracy": 91, "resistance": 14},
-    "UR":     {"hp": 1180, "atk": 215, "def": 92,  "spd": 140, "chakra": 130, "crit_rate": 12, "crit_damage": 175, "accuracy": 93, "resistance": 18},
-    "GR":     {"hp": 1260, "atk": 230, "def": 98,  "spd": 145, "chakra": 140, "crit_rate": 14, "crit_damage": 185, "accuracy": 94, "resistance": 22},
-    "LR":     {"hp": 1320, "atk": 245, "def": 105, "spd": 150, "chakra": 150, "crit_rate": 16, "crit_damage": 195, "accuracy": 95, "resistance": 26},
-    "MYTHIC": {"hp": 1450, "atk": 270, "def": 115, "spd": 160, "chakra": 165, "crit_rate": 18, "crit_damage": 210, "accuracy": 96, "resistance": 30},
+    "N":      {"hp": 500,  "atk": 75,   "def": 38,  "spd": 80,  "chakra": 95,  "crit_rate": 4,  "crit_damage": 135, "accuracy": 83, "resistance": 4},
+    "R":      {"hp": 800,  "atk": 115,  "def": 60,  "spd": 95,  "chakra": 100, "crit_rate": 6,  "crit_damage": 145, "accuracy": 87, "resistance": 7},
+    "SR":     {"hp": 1240, "atk": 178,  "def": 93,  "spd": 113, "chakra": 118, "crit_rate": 8,  "crit_damage": 155, "accuracy": 89, "resistance": 10},
+    "SSR":    {"hp": 1920, "atk": 276,  "def": 144, "spd": 132, "chakra": 138, "crit_rate": 11, "crit_damage": 170, "accuracy": 91, "resistance": 15},
+    "UR":     {"hp": 2980, "atk": 430,  "def": 224, "spd": 155, "chakra": 160, "crit_rate": 14, "crit_damage": 185, "accuracy": 93, "resistance": 20},
+    "LR":     {"hp": 4620, "atk": 665,  "def": 348, "spd": 180, "chakra": 185, "crit_rate": 18, "crit_damage": 210, "accuracy": 95, "resistance": 28},
+    "GR":     {"hp": 7160, "atk": 1030, "def": 540, "spd": 210, "chakra": 215, "crit_rate": 22, "crit_damage": 240, "accuracy": 96, "resistance": 36},
+    "MYTHIC": {"hp": 11100,"atk": 1600, "def": 837, "spd": 244, "chakra": 250, "crit_rate": 28, "crit_damage": 280, "accuracy": 98, "resistance": 48},
 }
 STAT_KEYS = ("hp", "atk", "def", "spd", "chakra", "crit_rate", "crit_damage", "accuracy", "resistance")
 ROLE_MOD = {
@@ -337,74 +344,371 @@ def _hero_stats(rarity, role):
     return out
 
 
+# ============================================================
+# HERO COMBAT KIT ARCHITECTURE
+# ============================================================
+# Each role has a deliberately different combat identity.
+#
+# Attacker  = burst damage + elemental pressure
+# Tank      = shields + stun + defensive control
+# Assassin  = bleed + marks + execution pressure
+# Mage      = burn/poison DOT + explosive AOE
+# Healer    = powerful healing + regeneration/support
+# Control   = stun/freeze + ATK/DEF disruption
+# Bruiser   = bleed + sustained frontline damage
+# Support   = healing + shielding + team utility
+#
+# Rarity increases power and kit complexity. Higher rarities
+# receive an additional Ascendant skill through _hero_jutsus.
+# ============================================================
+
+
+def _effect(effect_type, chance=100, duration=2, value=0):
+    """Small helper to keep combat-effect definitions consistent."""
+    effect = {
+        "type": effect_type,
+        "chance": chance,
+        "duration": duration,
+    }
+    if value:
+        effect["value"] = value
+    return effect
+
+
 def _kit_support(hid, element, el, first, ri):
     return [
-        {"id": f"{hid}_b", "name": f"{element} Bolt", "type": "attack", "power": 95, "chakra_cost": 0, "chakra_gain": 30, "element": element, "description": f"A bolt of {el} energy. Builds chakra."},
-        {"id": f"{hid}_heal", "name": "Divine Blessing", "type": "heal", "power": 200 + ri * 38, "chakra_cost": 55 + ri * 2, "chakra_gain": 0, "element": element, "description": "Restores a large amount of an ally's HP."},
-        {"id": f"{hid}_aoe", "name": f"{element} Radiance", "type": "aoe", "power": 125 + ri * 16, "chakra_cost": 70 + ri * 3, "chakra_gain": 0, "element": element, "description": f"Unleashes {el} energy on all enemies."},
+        {
+            "id": f"{hid}_b",
+            "name": f"{element} Guidance",
+            "type": "attack",
+            "power": 82 + ri * 3,
+            "chakra_cost": 0,
+            "chakra_gain": 34,
+            "element": element,
+            "description": f"A focused pulse of {el} energy that builds chakra.",
+        },
+        {
+            "id": f"{hid}_blessing",
+            "name": "Divine Blessing",
+            "type": "heal",
+            "power": 185 + ri * 42,
+            "chakra_cost": 50 + ri * 2,
+            "chakra_gain": 0,
+            "element": element,
+            "description": "Restores a significant amount of an ally's HP.",
+        },
+        {
+            "id": f"{hid}_ward",
+            "name": f"{first}'s Ward",
+            "type": "shield",
+            "power": 110 + ri * 20,
+            "chakra_cost": 68 + ri * 2,
+            "chakra_gain": 0,
+            "element": element,
+            "description": "Creates a protective ward around an ally.",
+        },
     ]
 
 
 def _kit_tank(hid, element, el, first, ri):
     return [
-        {"id": f"{hid}_b", "name": f"{element} Smash", "type": "attack", "power": 95, "chakra_cost": 0, "chakra_gain": 28, "element": element, "description": "A heavy blow. Builds chakra."},
-        {"id": f"{hid}_sig", "name": f"{first}'s Wrath", "type": "attack", "power": 160 + ri * 18, "chakra_cost": 45 + ri * 2, "chakra_gain": 0, "element": element, "description": f"A crushing {el} strike on one foe."},
-        {"id": f"{hid}_guard", "name": "Aegis Ward", "type": "shield", "power": 0, "chakra_cost": 50 + ri * 2, "chakra_gain": 0, "element": element, "description": "Grants a powerful damage shield to an ally."},
+        {
+            "id": f"{hid}_b",
+            "name": f"{element} Smash",
+            "type": "attack",
+            "power": 100 + ri * 3,
+            "chakra_cost": 0,
+            "chakra_gain": 30,
+            "element": element,
+            "description": "A crushing frontline strike that builds chakra.",
+        },
+        {
+            "id": f"{hid}_crush",
+            "name": f"{first}'s Crushing Blow",
+            "type": "attack",
+            "power": 145 + ri * 18,
+            "chakra_cost": 42 + ri * 2,
+            "chakra_gain": 0,
+            "element": element,
+            "effects": [
+                _effect("stun", chance=3 + ri * 3, duration=1),
+            ],
+            "description": "A devastating blow with a chance to stun the target.",
+        },
+        {
+            "id": f"{hid}_guard",
+            "name": "Aegis Ward",
+            "type": "shield",
+            "power": 150 + ri * 24,
+            "chakra_cost": 60 + ri * 2,
+            "chakra_gain": 0,
+            "element": element,
+            "description": "Raises a powerful protective shield around an ally.",
+        },
     ]
 
 
 def _kit_assassin(hid, element, el, first, ri):
     return [
-        {"id": f"{hid}_b", "name": f"{element} Slash", "type": "attack", "power": 110, "chakra_cost": 0, "chakra_gain": 32, "element": element, "description": "A quick strike. Builds chakra."},
-        {"id": f"{hid}_sig", "name": f"{first}'s Execution", "type": "attack", "power": 200 + ri * 24, "chakra_cost": 50 + ri * 2, "chakra_gain": 0, "element": element, "description": f"A merciless {el} blow to one enemy."},
-        {"id": f"{hid}_aoe", "name": f"{element} Eclipse", "type": "aoe", "power": 155 + ri * 14, "chakra_cost": 80 + ri * 2, "chakra_gain": 0, "element": element, "description": f"{element} energy ravages all foes."},
+        {
+            "id": f"{hid}_b",
+            "name": f"{element} Slash",
+            "type": "attack",
+            "power": 112 + ri * 4,
+            "chakra_cost": 0,
+            "chakra_gain": 34,
+            "element": element,
+            "description": "A swift precision strike that builds chakra.",
+        },
+        {
+            "id": f"{hid}_bleed",
+            "name": "Severing Shadow",
+            "type": "attack",
+            "power": 145 + ri * 17,
+            "chakra_cost": 42 + ri * 2,
+            "chakra_gain": 0,
+            "element": element,
+            "effects": [
+                _effect(
+                    "bleed",
+                    chance=5 + ri * 4,
+                    duration=3,
+                    value=24 + ri * 2,
+                ),
+            ],
+            "description": "A vicious strike that leaves the enemy bleeding.",
+        },
+        {
+            "id": f"{hid}_execution",
+            "name": f"{first}'s Execution",
+            "type": "attack",
+            "power": 215 + ri * 25,
+            "chakra_cost": 75 + ri * 3,
+            "chakra_gain": 0,
+            "element": element,
+            "description": "A lethal finishing strike designed to destroy weakened enemies.",
+        },
     ]
 
 
 def _kit_mage(hid, element, el, first, ri):
     return [
-        {"id": f"{hid}_b", "name": f"{element} Spark", "type": "attack", "power": 105, "chakra_cost": 0, "chakra_gain": 30, "element": element, "description": f"A crackling burst of {el} energy. Builds chakra."},
-        {"id": f"{hid}_sig", "name": f"{first}'s Arcanum", "type": "attack", "power": 210 + ri * 26, "chakra_cost": 50 + ri * 2, "chakra_gain": 0, "element": element, "description": f"A concentrated blast of pure {el} magic."},
-        {"id": f"{hid}_aoe", "name": f"{element} Nova", "type": "aoe", "power": 160 + ri * 18, "chakra_cost": 80 + ri * 3, "chakra_gain": 0, "element": element, "description": f"A detonation of {el} magic engulfs every enemy."},
+        {
+            "id": f"{hid}_b",
+            "name": f"{element} Spark",
+            "type": "attack",
+            "power": 95 + ri * 4,
+            "chakra_cost": 0,
+            "chakra_gain": 31,
+            "element": element,
+            "description": f"A concentrated spark of {el} magic that builds chakra.",
+        },
+        {
+            "id": f"{hid}_curse",
+            "name": "Arcane Affliction",
+            "type": "attack",
+            "power": 125 + ri * 15,
+            "chakra_cost": 45 + ri * 2,
+            "chakra_gain": 0,
+            "element": element,
+            "effects": [
+                _effect(
+                    "burn" if element in ("Fire", "Light") else "poison",
+                    chance=5 + ri * 4,
+                    duration=3,
+                    value=22 + ri * 2,
+                ),
+            ],
+            "description": "Inflicts a lingering elemental affliction on the target.",
+        },
+        {
+            "id": f"{hid}_nova",
+            "name": f"{element} Nova",
+            "type": "aoe",
+            "power": 175 + ri * 21,
+            "chakra_cost": 78 + ri * 3,
+            "chakra_gain": 0,
+            "element": element,
+            "description": f"A catastrophic eruption of {el} magic strikes every enemy.",
+        },
     ]
 
 
 def _kit_healer(hid, element, el, first, ri):
     return [
-        {"id": f"{hid}_b", "name": f"{element} Mend", "type": "attack", "power": 90, "chakra_cost": 0, "chakra_gain": 30, "element": element, "description": "A modest strike. Builds chakra."},
-        {"id": f"{hid}_heal", "name": f"{first}'s Renewal", "type": "heal", "power": 230 + ri * 42, "chakra_cost": 55 + ri * 2, "chakra_gain": 0, "element": element, "description": "A potent restoration that mends an ally's deepest wounds."},
-        {"id": f"{hid}_aoe", "name": f"{element} Sanctuary", "type": "heal", "power": 140 + ri * 22, "chakra_cost": 75 + ri * 3, "chakra_gain": 0, "element": element, "description": "A wave of restorative energy washes over the whole team."},
+        {
+            "id": f"{hid}_b",
+            "name": f"{element} Mend",
+            "type": "attack",
+            "power": 78 + ri * 3,
+            "chakra_cost": 0,
+            "chakra_gain": 33,
+            "element": element,
+            "description": "A modest elemental strike that builds chakra.",
+        },
+        {
+            "id": f"{hid}_renewal",
+            "name": f"{first}'s Renewal",
+            "type": "heal",
+            "power": 240 + ri * 45,
+            "chakra_cost": 52 + ri * 2,
+            "chakra_gain": 0,
+            "element": element,
+            "description": "Restores a massive amount of HP to a wounded ally.",
+        },
+        {
+            "id": f"{hid}_sanctuary",
+            "name": "Sacred Sanctuary",
+            "type": "shield",
+            "power": 130 + ri * 23,
+            "chakra_cost": 72 + ri * 3,
+            "chakra_gain": 0,
+            "element": element,
+            "description": "Places a powerful protective barrier on an endangered ally.",
+        },
     ]
 
 
 def _kit_control(hid, element, el, first, ri):
+    control_effect = "freeze" if element in ("Water", "Wind") else "stun"
+
     return [
-        {"id": f"{hid}_b", "name": f"{element} Snare", "type": "attack", "power": 100, "chakra_cost": 0, "chakra_gain": 30, "element": element, "description": f"A binding lash of {el} energy. Builds chakra."},
-        {"id": f"{hid}_sig", "name": f"{first}'s Grasp", "type": "attack", "power": 175 + ri * 20, "chakra_cost": 45 + ri * 2, "chakra_gain": 0, "element": element, "description": f"A disabling {el} strike that disrupts the target."},
-        {"id": f"{hid}_aoe", "name": f"{element} Lockdown", "type": "aoe", "power": 135 + ri * 15, "chakra_cost": 75 + ri * 3, "chakra_gain": 0, "element": element, "description": f"{element} energy binds every enemy at once."},
+        {
+            "id": f"{hid}_b",
+            "name": f"{element} Snare",
+            "type": "attack",
+            "power": 88 + ri * 3,
+            "chakra_cost": 0,
+            "chakra_gain": 32,
+            "element": element,
+            "description": f"A binding lash of {el} energy that builds chakra.",
+        },
+        {
+            "id": f"{hid}_disable",
+            "name": f"{first}'s Grasp",
+            "type": "attack",
+            "power": 130 + ri * 16,
+            "chakra_cost": 45 + ri * 2,
+            "chakra_gain": 0,
+            "element": element,
+            "effects": [
+                _effect(
+                    control_effect,
+                    chance=3 + ri * 3,
+                    duration=1,
+                ),
+            ],
+            "description": "Disrupts the enemy and may prevent their next action.",
+        },
+        {
+            "id": f"{hid}_weakness",
+            "name": "Shattering Curse",
+            "type": "aoe",
+            "power": 115 + ri * 15,
+            "chakra_cost": 72 + ri * 3,
+            "chakra_gain": 0,
+            "element": element,
+            "effects": [
+                _effect(
+                    "def_down",
+                    chance=8 + ri * 4,
+                    duration=2,
+                    value=18 + ri * 2,
+                ),
+            ],
+            "description": "Damages all enemies and weakens their defenses.",
+        },
     ]
 
 
 def _kit_bruiser(hid, element, el, first, ri):
     return [
-        {"id": f"{hid}_b", "name": f"{element} Haymaker", "type": "attack", "power": 105, "chakra_cost": 0, "chakra_gain": 27, "element": element, "description": "A heavy-handed blow. Builds chakra."},
-        {"id": f"{hid}_sig", "name": f"{first}'s Reckoning", "type": "attack", "power": 195 + ri * 21, "chakra_cost": 45 + ri * 2, "chakra_gain": 0, "element": element, "description": f"A brutal {el}-charged haymaker on one foe."},
-        {"id": f"{hid}_aoe", "name": f"{element} Rampage", "type": "aoe", "power": 145 + ri * 17, "chakra_cost": 75 + ri * 3, "chakra_gain": 0, "element": element, "description": f"A wide {el} rampage crashing into all enemies."},
+        {
+            "id": f"{hid}_b",
+            "name": f"{element} Haymaker",
+            "type": "attack",
+            "power": 108 + ri * 4,
+            "chakra_cost": 0,
+            "chakra_gain": 29,
+            "element": element,
+            "description": "A brutal frontline blow that builds chakra.",
+        },
+        {
+            "id": f"{hid}_maul",
+            "name": "Relentless Maul",
+            "type": "attack",
+            "power": 165 + ri * 19,
+            "chakra_cost": 44 + ri * 2,
+            "chakra_gain": 0,
+            "element": element,
+            "effects": [
+                _effect(
+                    "bleed",
+                    chance=5 + ri * 4,
+                    duration=3,
+                    value=20 + ri * 2,
+                ),
+            ],
+            "description": "A savage attack that leaves the target bleeding.",
+        },
+        {
+            "id": f"{hid}_rampage",
+            "name": f"{element} Rampage",
+            "type": "aoe",
+            "power": 155 + ri * 19,
+            "chakra_cost": 76 + ri * 3,
+            "chakra_gain": 0,
+            "element": element,
+            "description": f"A violent {el} rampage crashes into every enemy.",
+        },
+    ]
+
+
+def _kit_attacker(hid, element, el, first, ri):
+    return [
+        {
+            "id": f"{hid}_b",
+            "name": f"{element} Strike",
+            "type": "attack",
+            "power": 110 + ri * 4,
+            "chakra_cost": 0,
+            "chakra_gain": 31,
+            "element": element,
+            "description": f"A direct strike infused with {el} energy.",
+        },
+        {
+            "id": f"{hid}_burst",
+            "name": f"{first}'s Onslaught",
+            "type": "attack",
+            "power": 205 + ri * 24,
+            "chakra_cost": 48 + ri * 2,
+            "chakra_gain": 0,
+            "element": element,
+            "description": "An overwhelming burst of concentrated power.",
+        },
+        {
+            "id": f"{hid}_cataclysm",
+            "name": f"{element} Cataclysm",
+            "type": "aoe",
+            "power": 160 + ri * 20,
+            "chakra_cost": 78 + ri * 3,
+            "chakra_gain": 0,
+            "element": element,
+            "description": f"A destructive wave of {el} energy devastates all enemies.",
+        },
     ]
 
 
 def _kit_default(hid, element, el, first, ri):
-    return [
-        {"id": f"{hid}_b", "name": f"{element} Strike", "type": "attack", "power": 100, "chakra_cost": 0, "chakra_gain": 25, "element": element, "description": "An elemental strike. Builds chakra."},
-        {"id": f"{hid}_sig", "name": f"{first}'s Onslaught", "type": "attack", "power": 180 + ri * 22, "chakra_cost": 40 + ri * 3, "chakra_gain": 0, "element": element, "description": f"A devastating {el} blow on one enemy."},
-        {"id": f"{hid}_aoe", "name": f"{element} Cataclysm", "type": "aoe", "power": 130 + ri * 16, "chakra_cost": 70 + ri * 4, "chakra_gain": 0, "element": element, "description": f"Erupts with {el} energy hitting all enemies."},
-    ]
+    return _kit_attacker(hid, element, el, first, ri)
 
 
-# Role -> kit-builder lookup (replaces an 8-branch if/elif chain). Every
-# builder shares the exact same signature so _hero_jutsus can stay a single
-# dict lookup regardless of how many roles get added later.
+# ============================================================
+# ROLE -> KIT BUILDER
+# ============================================================
+
 _ROLE_KIT_BUILDERS = {
+    "Attacker": _kit_attacker,
     "Support": _kit_support,
     "Tank": _kit_tank,
     "Assassin": _kit_assassin,
@@ -415,22 +719,360 @@ _ROLE_KIT_BUILDERS = {
 }
 
 
+def _add_ascendant_skill(kit, hid, name, element, el, role, ri):
+    """Adds a genuinely role-specific ultimate for high-rarity heroes."""
+
+    first = name.split(" ")[0]
+
+    if role == "Tank":
+        skill = {
+            "id": f"{hid}_asc",
+            "name": f"{first}'s Fortress",
+            "type": "shield",
+            "power": 230 + ri * 30,
+            "chakra_cost": 105,
+            "chakra_gain": 0,
+            "element": element,
+            "ascendant": True,
+            "description": "An ascendant defensive technique that creates an immense protective barrier.",
+        }
+
+    elif role == "Assassin":
+        skill = {
+            "id": f"{hid}_asc",
+            "name": f"{first}'s Final Execution",
+            "type": "attack",
+            "power": 300 + ri * 32,
+            "chakra_cost": 110,
+            "chakra_gain": 0,
+            "element": element,
+            "ascendant": True,
+            "description": "An ultimate assassination technique capable of obliterating weakened targets.",
+        }
+
+    elif role == "Mage":
+        skill = {
+            "id": f"{hid}_asc",
+            "name": f"{element} Apocalypse",
+            "type": "aoe",
+            "power": 245 + ri * 30,
+            "chakra_cost": 110,
+            "chakra_gain": 0,
+            "element": element,
+            "ascendant": True,
+            "effects": [
+                _effect(
+                    "burn" if element in ("Fire", "Light") else "poison",
+                    chance=100,
+                    duration=3,
+                    value=28 + ri * 2,
+                ),
+            ],
+            "description": f"An apocalyptic eruption of {el} magic engulfs the battlefield.",
+        }
+
+    elif role == "Healer":
+        skill = {
+            "id": f"{hid}_asc",
+            "name": f"{first}'s Miracle",
+            "type": "heal",
+            "power": 300 + ri * 45,
+            "chakra_cost": 105,
+            "chakra_gain": 0,
+            "element": element,
+            "ascendant": True,
+            "description": "An ascendant restoration capable of saving an ally from near defeat.",
+        }
+
+    elif role == "Support":
+        skill = {
+            "id": f"{hid}_asc",
+            "name": "Celestial Intervention",
+            "type": "heal",
+            "power": 250 + ri * 38,
+            "chakra_cost": 105,
+            "chakra_gain": 0,
+            "element": element,
+            "ascendant": True,
+            "description": "A divine intervention that restores a massive amount of vitality.",
+        }
+
+    elif role == "Control":
+        skill = {
+            "id": f"{hid}_asc",
+            "name": "Absolute Dominion",
+            "type": "aoe",
+            "power": 185 + ri * 24,
+            "chakra_cost": 110,
+            "chakra_gain": 0,
+            "element": element,
+            "ascendant": True,
+            "effects": [
+                _effect("stun", chance=45 + min(ri * 2, 25), duration=1),
+            ],
+            "description": "A battlefield-wide domination technique that can disable multiple enemies.",
+        }
+
+    elif role == "Bruiser":
+        skill = {
+            "id": f"{hid}_asc",
+            "name": f"{first}'s Berserker Rampage",
+            "type": "aoe",
+            "power": 230 + ri * 28,
+            "chakra_cost": 110,
+            "chakra_gain": 0,
+            "element": element,
+            "ascendant": True,
+            "effects": [
+                _effect(
+                    "bleed",
+                    chance=85,
+                    duration=3,
+                    value=25 + ri * 2,
+                ),
+            ],
+            "description": "An unstoppable rampage that tears through every enemy.",
+        }
+
+    else:
+        skill = {
+            "id": f"{hid}_asc",
+            "name": f"{first}'s Ascension",
+            "type": "aoe",
+            "power": 260 + ri * 30,
+            "chakra_cost": 110,
+            "chakra_gain": 0,
+            "element": element,
+            "ascendant": True,
+            "description": f"The ultimate ascendant manifestation of {first}'s {el} power.",
+        }
+
+    kit.append(skill)
+
+# ============================================================
+# RARITY MASTERY SYSTEM
+# ============================================================
+# Rarity now changes gameplay mechanics, not just raw stats.
+#
+# N / R      = Standard kit
+# SR         = Improved skill power
+# SSR        = Enhanced effect reliability
+# UR         = Superior chakra efficiency
+# GR         = Ascendant ultimate
+# LR         = Mastery-enhanced combat effects
+# MYTHIC     = Extreme mastery and signature-level bonuses
+# ============================================================
+
+
+# Status effect types whose application chance should be capped by rarity.
+_STATUS_EFFECT_TYPES = frozenset({"burn", "poison", "bleed", "stun", "freeze", "atk_down", "def_down", "shock", "dispel"})
+# Max status-effect chance per rarity tier. R heroes get 5-15%, scaling up
+# to 60% for MYTHIC so high-rarity enemies feel dangerous without making
+# low-rarity fights a CC chain.
+_RARITY_EFFECT_CAP = {"N": 10, "R": 15, "SR": 20, "SSR": 25, "UR": 30, "LR": 35, "GR": 45, "MYTHIC": 60}
+
+
+def _normalize_effect_chances(kit, rarity):
+    """Cap status-effect application chances to rarity-appropriate levels."""
+    cap = _RARITY_EFFECT_CAP.get(rarity, 15)
+    skills = kit if isinstance(kit, list) else kit.get("skills", [])
+    for skill in skills:
+        for effect in skill.get("effects", []):
+            if effect.get("type") in _STATUS_EFFECT_TYPES:
+                if effect.get("chance", 0) > cap:
+                    effect["chance"] = cap
+    return kit
+
+
+def _apply_rarity_mastery(kit, rarity, role, ri):
+    """
+    Enhances a generated hero kit based on rarity.
+
+    This intentionally modifies existing skills rather than adding
+    generic duplicate abilities. Higher rarities therefore feel
+    mechanically stronger while preserving role identity.
+    """
+
+    # --------------------------------------------------------
+    # SR — refined combat techniques
+    # Small power improvement to signature abilities.
+    # --------------------------------------------------------
+    if ri >= RARITY_ORDER["SR"]:
+        for skill in kit:
+            if skill["chakra_cost"] > 0:
+                skill["power"] = int(skill.get("power", 0) * 1.05)
+
+    # --------------------------------------------------------
+    # SSR — improved mastery of status effects
+    # Makes effects more reliable.
+    # --------------------------------------------------------
+    if ri >= RARITY_ORDER["SSR"]:
+        for skill in kit:
+            for effect in skill.get("effects", []):
+                if effect.get("chance", 0) < 100:
+                    effect["chance"] = min(
+                        100,
+                        effect["chance"] + 5
+                    )
+
+    # --------------------------------------------------------
+    # UR — superior chakra control
+    # Powerful techniques become more efficient.
+    # --------------------------------------------------------
+    if ri >= RARITY_ORDER["UR"]:
+        for skill in kit:
+            cost = skill.get("chakra_cost", 0)
+
+            if cost > 0:
+                skill["chakra_cost"] = max(
+                    10,
+                    int(cost * 0.90)
+                )
+
+            if skill.get("chakra_gain", 0) > 0:
+                skill["chakra_gain"] += 5
+
+    # --------------------------------------------------------
+    # GR — Ascendant heroes gain stronger active techniques.
+    # The actual Ascendant skill is added separately.
+    # --------------------------------------------------------
+    if ri >= RARITY_ORDER["GR"]:
+        for skill in kit:
+            if skill.get("ascendant"):
+                skill["power"] = int(
+                    skill.get("power", 0) * 1.12
+                )
+
+    # --------------------------------------------------------
+    # LR — Legendary mastery.
+    #
+    # Each role receives a mechanical specialization.
+    # --------------------------------------------------------
+    if ri >= RARITY_ORDER["LR"]:
+
+        if role == "Assassin":
+            for skill in kit:
+                for effect in skill.get("effects", []):
+                    if effect.get("type") == "bleed":
+                        effect["duration"] += 1
+                        effect["value"] = int(
+                            effect.get("value", 0) * 1.25
+                        )
+
+        elif role == "Mage":
+            for skill in kit:
+                for effect in skill.get("effects", []):
+                    if effect.get("type") in ("burn", "poison"):
+                        effect["duration"] += 1
+                        effect["value"] = int(
+                            effect.get("value", 0) * 1.25
+                        )
+
+        elif role == "Tank":
+            for skill in kit:
+                if skill.get("type") == "shield":
+                    skill["power"] = int(
+                        skill.get("power", 0) * 1.25
+                    )
+
+        elif role == "Healer":
+            for skill in kit:
+                if skill.get("type") == "heal":
+                    skill["power"] = int(
+                        skill.get("power", 0) * 1.20
+                    )
+
+        elif role == "Control":
+            for skill in kit:
+                for effect in skill.get("effects", []):
+                    if effect.get("type") in (
+                        "stun",
+                        "freeze",
+                        "def_down",
+                    ):
+                        effect["chance"] = min(
+                            100,
+                            effect.get("chance", 0) + 15
+                        )
+
+        elif role == "Support":
+            for skill in kit:
+                if skill.get("type") in ("heal", "shield"):
+                    skill["power"] = int(
+                        skill.get("power", 0) * 1.18
+                    )
+
+        elif role == "Bruiser":
+            for skill in kit:
+                if skill.get("type") == "attack":
+                    skill["power"] = int(
+                        skill.get("power", 0) * 1.15
+                    )
+
+        else:  # Attacker
+            for skill in kit:
+                if skill.get("type") in ("attack", "aoe"):
+                    skill["power"] = int(
+                        skill.get("power", 0) * 1.12
+                    )
+
+    # --------------------------------------------------------
+    # MYTHIC — pinnacle mastery.
+    #
+    # Mythic heroes receive a major improvement to their
+    # signature/Ascendant abilities.
+    # --------------------------------------------------------
+    if ri >= RARITY_ORDER["MYTHIC"]:
+        for skill in kit:
+
+            # Ascendant becomes dramatically stronger.
+            if skill.get("ascendant"):
+                skill["power"] = int(
+                    skill.get("power", 0) * 1.20
+                )
+                skill["chakra_cost"] = max(
+                    40,
+                    int(skill.get("chakra_cost", 0) * 0.85)
+                )
+
+            # Status effects become more reliable.
+            for effect in skill.get("effects", []):
+                if effect.get("chance", 0) > 0:
+                    effect["chance"] = min(
+                        100,
+                        effect["chance"] + 10
+                    )
+
+    # Normalize: cap status-effect chances to rarity-appropriate levels so
+    # lower-rarity heroes can't chain-CC enemies and high-rarity heroes feel
+    # meaningfully more reliable without being guaranteed.
+    _normalize_effect_chances(kit, rarity)
+
+    return kit
+
+
 def _hero_jutsus(hid, name, element, rarity, role):
     ri = RARITY_ORDER[rarity]
     first = name.split(" ")[0]
     el = element.lower()
-    kit = _ROLE_KIT_BUILDERS.get(role, _kit_default)(hid, element, el, first, ri)
-    # UR and above unlock a 4th, ultimate-tier ability — high chakra cost,
-    # highest impact. This is what makes top-rarity kits feel meaningfully
-    # deeper/more strategic than a common hero's straightforward kit.
-    if ri >= RARITY_ORDER["UR"]:
-        ult_type = "heal" if role in ("Support", "Healer") else "aoe"
-        kit.append({
-            "id": f"{hid}_ult", "name": f"{first}'s Ultimate — {element} Reckoning", "type": ult_type,
-            "power": (170 + ri * 24) if ult_type == "heal" else (185 + ri * 22),
-            "chakra_cost": 95 + ri * 3, "chakra_gain": 0, "element": element, "ultimate": True,
-            "description": f"An overwhelming release of {el} power — this hero's signature finishing move.",
-        })
+
+    # Build the role-specific core kit.
+    kit_builder = _ROLE_KIT_BUILDERS.get(role, _kit_default)
+    kit = kit_builder(hid, element, el, first, ri)
+
+    # LR and above receive a fourth active Ascendant ability, so elite
+    # rarities are mechanically different rather than just stronger. (Threshold
+    # is LR so both LR and the GR pinnacle — plus MYTHIC — receive it.)
+    if ri >= RARITY_ORDER["LR"]:
+        _add_ascendant_skill(kit, hid, name, element, el, role, ri)
+
+    # Rarity mastery tunes the kit further for high rarities.
+    kit = _apply_rarity_mastery(kit, rarity, role, ri)
+
+    # Auto-generate structured descriptions with target counts
+    from skill_descriptions import apply_descriptions
+    apply_descriptions({"skills": kit}, role)
+
     return kit
 
 
@@ -460,30 +1102,26 @@ _HERO_DEFS = [
     ("loki", "Loki", "Trickster Unbound", "Dark", "UR", "Assassin", "The trickster whose chains will shatter at Ragnarok."),
     ("hephaestus", "Hephaestus", "Divine Artificer", "Fire", "UR", "Attacker", "Greatest smith of the gods, whose forge never cools."),
     ("leviathan", "Leviathan", "Serpent of the Abyss", "Water", "UR", "Tank", "The great sea monster no weapon of man can pierce."),
-    ("brahma", "Brahma", "Creator of Worlds", "Light", "LR", "Support", "The creator god who shaped the universe from nothing."),
-    ("apep", "Apep", "Chaos Serpent", "Dark", "LR", "Assassin", "The eternal chaos serpent who devours the sun each night."),
+    ("brahma", "Brahma", "Creator of Worlds", "Light", "GR", "Support", "The creator god who shaped the universe from nothing."),
+    ("apep", "Apep", "Chaos Serpent", "Dark", "GR", "Assassin", "The eternal chaos serpent who devours the sun each night."),
 ]
 
 # Backfill the original 12 heroes with extended base_stats and ultimate abilities
 for _h in _ORIGINAL_12:
     _h["base_stats"] = _hero_stats(_h["rarity"], _h["role"])
-    if RARITY_ORDER[_h["rarity"]] >= RARITY_ORDER["UR"]:
-        # Add ultimate ability for UR+ heroes
-        _ri = RARITY_ORDER[_h["rarity"]]
-        _ult_type = "heal" if _h["role"] in ("Support", "Healer") else "aoe"
-        _h["jutsus"].append({
-            "id": f"{_h['id']}_ult", "name": f"{_h['name'].split()[0]}'s Ultimate — {_h['element']} Reckoning", "type": _ult_type,
-            "power": (170 + _ri * 24) if _ult_type == "heal" else (185 + _ri * 22),
-            "chakra_cost": 95 + _ri * 3, "chakra_gain": 0, "element": _h["element"], "ultimate": True,
-            "description": f"An overwhelming release of {_h['element'].lower()} power — this hero's signature finishing move.",
-        })
+    _kit = hero_skills.get_hero_kit(_h["id"], _h["name"], _h["element"], _h["rarity"], _h["role"])
+    if _kit:
+        _h["jutsus"] = _kit["skills"]
+    _h["passive"] = hero_skills.get_hero_passive(_h["id"], _h["role"])
     NINJA_CATALOG.append(_h)
 
 for _hid, _name, _title, _el, _rar, _role, _lore in _HERO_DEFS:
+    _kit = hero_skills.get_hero_kit(_hid, _name, _el, _rar, _role)
     NINJA_CATALOG.append({
         "id": _hid, "name": _name, "title": _title, "element": _el, "rarity": _rar,
         "role": _role, "lore": _lore, "base_stats": _hero_stats(_rar, _role),
-        "jutsus": _hero_jutsus(_hid, _name, _el, _rar, _role),
+        "jutsus": _kit["skills"] if _kit else _hero_jutsus(_hid, _name, _el, _rar, _role),
+        "passive": hero_skills.get_hero_passive(_hid, _role),
     })
 
 # ---------------------------------------------------------------------------
@@ -519,21 +1157,23 @@ _HERO_DEFS_V2 = [
     ("odin", "Odin", "All-Father", "Lightning", "UR", "Support", "Stormcall Legion", "The all-father, who traded an eye for infinite wisdom."),
     ("sekhmet", "Sekhmet", "Lioness of War", "Fire", "UR", "Assassin", "Emberforge Pantheon", "Lioness war-goddess whose breath once brought plague to enemies of Egypt."),
     ("inari", "Inari", "Fox of Fortune", "Light", "UR", "Mage", "Radiant Choir", "A shapeshifting kitsune deity of prosperity, rice, and cunning magic."),
-    ("ra", "Ra", "Sun Sovereign", "Light", "GR", "Mage", "Celestial Ascendancy", "The sun god who sails the sky each day to hold back eternal night."),
+    ("ra", "Ra", "Sun Sovereign", "Light", "LR", "Mage", "Celestial Ascendancy", "The sun god who sails the sky each day to hold back eternal night."),
     ("fenrir", "Fenrir", "The Bound Wolf", "Dark", "GR", "Bruiser", "Nightveil Syndicate", "A monstrous wolf prophesied to break its chains at the end of the world."),
-    ("perun", "Perun", "Thunder Warlord", "Lightning", "GR", "Attacker", "Stormcall Legion", "Slavic god of thunder who rides the storm astride a fiery chariot."),
-    ("tlaloc", "Tlaloc", "Rainstorm Sovereign", "Water", "GR", "Control", "Tidebound Covenant", "Aztec god of rain and storm, both life-giver and destroyer."),
-    ("izanami", "Izanami", "Queen of the Underworld", "Dark", "GR", "Healer", "Abyssal Depths Cabal", "Goddess of creation and death, ruling the underworld with tragic grace."),
-    ("ymir", "Ymir", "Primordial Giant", "Earth", "LR", "Tank", "Ironroot Dominion", "The first giant, from whose bones and flesh the world itself was formed."),
-    ("chronos", "Chronos", "Warden of Ages", "Dark", "MYTHIC", "Control", "Abyssal Depths Cabal", "The primordial embodiment of time, who can unravel a battle's very pace."),
-    ("yggdrasil_spirit", "Yggdrasil", "Heart of the World Tree", "Earth", "MYTHIC", "Support", "Celestial Ascendancy", "The spirit of the world tree, whose roots and branches sustain all realms."),
+    ("perun", "Perun", "Thunder Warlord", "Lightning", "LR", "Attacker", "Stormcall Legion", "Slavic god of thunder who rides the storm astride a fiery chariot."),
+    ("tlaloc", "Tlaloc", "Rainstorm Sovereign", "Water", "LR", "Control", "Tidebound Covenant", "Aztec god of rain and storm, both life-giver and destroyer."),
+    ("izanami", "Izanami", "Queen of the Underworld", "Dark", "LR", "Healer", "Abyssal Depths Cabal", "Goddess of creation and death, ruling the underworld with tragic grace."),
+    ("ymir", "Ymir", "Primordial Giant", "Earth", "GR", "Tank", "Ironroot Dominion", "The first giant, from whose bones and flesh the world itself was formed."),
+    ("chronos", "Chronos", "Warden of Ages", "Dark", "LR", "Control", "Abyssal Depths Cabal", "The primordial embodiment of time, who can unravel a battle's very pace."),
+    ("yggdrasil_spirit", "Yggdrasil", "Heart of the World Tree", "Earth", "LR", "Support", "Celestial Ascendancy", "The spirit of the world tree, whose roots and branches sustain all realms."),
 ]
 
 for _hid, _name, _title, _el, _rar, _role, _fac, _lore in _HERO_DEFS_V2:
+    _kit = hero_skills.get_hero_kit(_hid, _name, _el, _rar, _role)
     NINJA_CATALOG.append({
         "id": _hid, "name": _name, "title": _title, "element": _el, "rarity": _rar,
         "role": _role, "faction": _fac, "lore": _lore, "base_stats": _hero_stats(_rar, _role),
-        "jutsus": _hero_jutsus(_hid, _name, _el, _rar, _role), "is_placeholder_art": True,
+        "jutsus": _kit["skills"] if _kit else _hero_jutsus(_hid, _name, _el, _rar, _role),
+        "is_placeholder_art": True,
     })
 
 # ---------------------------------------------------------------------------
@@ -566,9 +1206,62 @@ for _n in NINJA_CATALOG:
     _n.setdefault("faction", _FACTION_OVERRIDE.get(_n["id"], _ELEMENT_FACTION_DEFAULT.get(_n["element"], "Crimson Leaf Order")))
     _tags = list(dict.fromkeys(_ROLE_TAGS.get(_n["role"], ["SINGLE_TARGET"]) + [_ELEMENT_TAG.get(_n["element"], "AOE")]))
     _n.setdefault("tags", _tags)
-    _n.setdefault("passive", _passive_for(_n["id"], _n["role"]))
+    _n.setdefault("passive", hero_skills.get_hero_passive(_n["id"], _n["role"]))
     _n.setdefault("is_placeholder_art", False)
     _n.setdefault("star_level_default", 1)
+
+# ---------------------------------------------------------------------------
+# HERO IDENTITY OVERHAUL — every hero receives combat personality beyond raw
+# damage. Existing manually-authored heroes and generated heroes are enriched
+# here so the entire roster uses the same combat language. Effects are attached
+# deterministically from hero identity/role/element and scale upward by rarity.
+# ---------------------------------------------------------------------------
+_ROLE_EFFECTS = {
+    "Attacker": [("burn", 8, 3, 28), ("bleed", 10, 3, 30), ("def_down", 12, 2, 18)],
+    "Tank": [("stun", 5, 1, 0), ("def_down", 12, 2, 20), ("atk_down", 10, 2, 18)],
+    "Support": [("atk_down", 10, 2, 15), ("def_down", 10, 2, 15), ("burn", 8, 2, 20)],
+    "Assassin": [("bleed", 12, 3, 34), ("poison", 10, 3, 26), ("def_down", 12, 2, 22)],
+    "Mage": [("burn", 12, 3, 34), ("poison", 10, 3, 30), ("def_down", 12, 2, 20)],
+    "Healer": [("atk_down", 8, 2, 16), ("freeze", 5, 1, 0), ("def_down", 8, 2, 15)],
+    "Control": [("stun", 8, 1, 0), ("freeze", 8, 1, 0), ("atk_down", 12, 2, 22)],
+    "Bruiser": [("bleed", 10, 3, 30), ("stun", 5, 1, 0), ("def_down", 10, 2, 18)],
+}
+
+# Rarity-based bonus and cap for identity effects — keeps R heroes at 5-15%
+# while allowing GR/MYTHIC enemies to feel dangerous.
+_IDENTITY_RARITY_BONUS = {"N": 0, "R": 0, "SR": 3, "SSR": 6, "UR": 10, "LR": 14, "GR": 18, "MYTHIC": 22}
+_IDENTITY_RARITY_CAP = {"N": 10, "R": 15, "SR": 20, "SSR": 25, "UR": 30, "LR": 35, "GR": 45, "MYTHIC": 60}
+
+def _identity_effect(hero, slot):
+    pool = _ROLE_EFFECTS.get(hero.get("role"), _ROLE_EFFECTS["Attacker"])
+    seed = sum(ord(c) for c in hero["id"]) + slot * 7
+    et, chance, duration, value = pool[seed % len(pool)]
+    rarity = hero.get("rarity", "R")
+    rarity_bonus = _IDENTITY_RARITY_BONUS.get(rarity, 0)
+    cap = _IDENTITY_RARITY_CAP.get(rarity, 15)
+    effect = {"type": et, "chance": min(cap, chance + rarity_bonus), "duration": duration}
+    if value:
+        effect["value"] = value + rarity_bonus // 2
+    return effect
+
+def _enrich_hero_identity(hero):
+    rarity = hero.get("rarity", "R")
+    rank = RARITY_ORDER.get(rarity, 1)
+    active_index = 0
+    for j in hero.get("jutsus", []):
+        if j.get("type") not in ("attack", "aoe"):
+            continue
+        # Basic attacks stay simple at low rarity, but higher rarity heroes
+        # increasingly bring secondary mechanics into battle.
+        if active_index > 0 or rank >= RARITY_ORDER.get("SSR", 3):
+            j.setdefault("effects", [])
+            if not j["effects"]:
+                j["effects"].append(_identity_effect(hero, active_index))
+        active_index += 1
+    hero["identity_rank"] = rarity
+
+for _n in NINJA_CATALOG:
+    _enrich_hero_identity(_n)
 
 # Portrait paths: original ninjas live in /ninjas, imported legends in
 # /heroes; roster-expansion heroes without finished art use a clearly
@@ -577,22 +1270,22 @@ _NINJA_IDS = {"blaze", "ripple", "zephyr", "boulder", "spark", "ember", "frost",
 _V2_IDS = {h[0] for h in _HERO_DEFS_V2}
 for _n in NINJA_CATALOG:
     if _n["id"] in _V2_IDS:
-        _n["portrait"] = "/heroes/_placeholder.png"
+        _n["portrait"] = "/heroes/_placeholder.webp"
     elif _n["id"] in _NINJA_IDS:
-        _n["portrait"] = f"/ninjas/{_n['id']}.png"
+        _n["portrait"] = f"/ninjas/{_n['id']}.webp"
     else:
-        _n["portrait"] = f"/heroes/{_n['id']}.png"
+        _n["portrait"] = f"/heroes/{_n['id']}.webp"
 
 CATALOG_BY_ID = {n["id"]: n for n in NINJA_CATALOG}
 
 # ---------------------------------------------------------------------------
 # 5-TIER RARITY SYSTEM. The catalog was authored across 8 legacy tiers; we
 # collapse them into exactly 5 canonical tiers (R < SR < SSR < UR < GR) with
-# GR as the pinnacle (and the pity target). Legacy N drops to R; the old top
-# tiers (LR / MYTHIC) fold up into GR. Base stats keep their authored values
-# so no existing hero is nerfed.
+# GR as the pinnacle. UR is the pity target; GR has NO pity (super rare).
+# Legacy N drops to R; the old top tiers (LR / MYTHIC) fold up into GR.
+# Base stats keep their authored values so no existing hero is nerfed.
 # ---------------------------------------------------------------------------
-RARITY_REMAP = {"N": "R", "R": "R", "SR": "SR", "SSR": "SSR", "UR": "UR", "GR": "GR", "LR": "GR", "MYTHIC": "GR"}
+RARITY_REMAP = {"N": "R", "R": "R", "SR": "SR", "SSR": "SSR", "UR": "UR", "GR": "GR", "LR": "LR", "MYTHIC": "GR"}
 for _n in NINJA_CATALOG:
     _n["rarity"] = RARITY_REMAP.get(_n["rarity"], _n["rarity"])
 CATALOG_BY_ID = {n["id"]: n for n in NINJA_CATALOG}
@@ -601,28 +1294,44 @@ STARTER_NINJAS = ["blaze", "ripple", "zephyr"]
 
 # Weighted summon pool (per rarity). Lower rarity = higher chance.
 # GEM banner (premium) — the standard, pity-backed rates.
-SUMMON_WEIGHTS = {"R": 1000, "SR": 320, "SSR": 95, "UR": 20, "GR": 6}
+SUMMON_WEIGHTS = {"R": 10000, "SR": 3321, "SSR": 1107, "UR": 342, "LR": 171, "GR": 21}
 # GOLD/RYO banner (budget) — SUPER low chance at rare heroes and NO pity.
 # Heavily floored to R/SR; UR/GR are vanishingly rare here.
-GOLD_SUMMON_WEIGHTS = {"R": 4000, "SR": 520, "SSR": 60, "UR": 4, "GR": 1}
-SUMMON_COST = 300
+GOLD_SUMMON_WEIGHTS = {"R": 10000, "SR": 1258, "SSR": 193, "UR": 37, "LR": 4, "GR": 2}
+# Gold (Ryo) summon cost — significantly increased from 300 to make gold
+# summons a meaningful decision rather than something players can spam.
+# A new player clearing Chapter 1 earns ~10k Ryo (first clears + rewards),
+# so 5000 = ~2 summons per chapter of first-clear progress. Daily income
+# (login + missions + stage replays + gold vault) is ~2.5k-4k Ryo, giving
+# roughly 2-3 summons per day from routine play.
+SUMMON_COST = 10000
+# x10 Gold Summon — 10x the single cost (no bulk discount).
+GOLD_SUMMON_X10_COST = 100000
 
 # Shards gained when pulling a hero already owned (duplicate protection —
 # duplicates are NEVER wasted). Lower rarity yields more shards since it's
 # pulled far more often; shards feed the star-up system.
-SHARD_YIELD_PER_DUPLICATE = {"R": 100, "SR": 100, "SSR": 100, "UR": 100, "GR": 100}
-STAR_LEVEL_MAX = 6
+SHARD_YIELD_PER_DUPLICATE = {"R": 100, "SR": 100, "SSR": 100, "UR": 100, "LR": 100, "GR": 100, "MYTHIC": 100}
+# Absolute star ceiling across all rarities (GR caps at 8). Per-rarity caps
+# live in progression.MAX_STARS; use max_stars_for_rarity() for the real cap.
+STAR_LEVEL_MAX = 8
+
+
+def max_stars_for_rarity(rarity: str) -> int:
+    """Per-rarity star cap (R=3 ... GR=8). Falls back to the absolute ceiling
+    for rarities outside the ascension ladder (N / MYTHIC)."""
+    import progression as _prog
+    return _prog.get_max_stars_for_rarity(rarity)
 
 
 def star_up_cost(rarity: str, current_star: int) -> int:
-    """Shards required to raise a hero from `current_star` to `current_star + 1`."""
-    ri = RARITY_ORDER[rarity]
-    return round((40 + ri * 15) * (1 + 0.6 * (current_star - 1)))
+    """Legacy helper; returns the current centralized Evolution shard cost."""
+    return evolution_cost(rarity, current_star).get("shards", 0) if evolution_cost(rarity, current_star) else 0
 
 # ---------------------------------------------------------------------------
 # Campaign stages
 # ---------------------------------------------------------------------------
-STAGES = [
+_CURATED_STAGES = [
     {"id": "s1", "chapter": 1, "name": "Bandits at the Gate", "region": "Leaf Outskirts",
      "enemies": [{"template_id": "blaze", "level": 1}, {"template_id": "boulder", "level": 1}],
      "rewards": {"ryo": 150, "exp": 40}, "first_clear": {"ryo": 200, "ninja": None}},
@@ -631,37 +1340,37 @@ STAGES = [
      "rewards": {"ryo": 170, "exp": 50}, "first_clear": {"ryo": 250, "ninja": None}},
     {"id": "s3", "chapter": 1, "name": "Forest Ambush", "region": "Misty Woods",
      "enemies": [{"template_id": "zephyr", "level": 3}, {"template_id": "boulder", "level": 3}, {"template_id": "spark", "level": 2}],
-     "rewards": {"ryo": 200, "exp": 65}, "first_clear": {"ryo": 300, "ninja": "ember"}},
+     "rewards": {"ryo": 200, "exp": 65}, "first_clear": {"ryo": 300, "ninja": "blaze", "items": {"exp_tome_minor": 2}}},
     {"id": "s4", "chapter": 2, "name": "River of Blades", "region": "Misty Woods",
      "enemies": [{"template_id": "ripple", "level": 5}, {"template_id": "frost", "level": 4}],
      "rewards": {"ryo": 230, "exp": 80}, "first_clear": {"ryo": 350, "ninja": None}},
     {"id": "s5", "chapter": 2, "name": "The Rogue Medic", "region": "Misty Woods",
      "enemies": [{"template_id": "frost", "level": 6}, {"template_id": "ripple", "level": 5}, {"template_id": "ember", "level": 5}],
-     "rewards": {"ryo": 260, "exp": 95}, "first_clear": {"ryo": 400, "ninja": "frost"}},
+     "rewards": {"ryo": 260, "exp": 95}, "first_clear": {"ryo": 400, "ninja": "ripple", "items": {"exp_tome_minor": 2}}},
     {"id": "s6", "chapter": 2, "name": "Stone Sentinels", "region": "Rocky Pass",
      "enemies": [{"template_id": "terra", "level": 7}, {"template_id": "boulder", "level": 7}],
      "rewards": {"ryo": 300, "exp": 115}, "first_clear": {"ryo": 450, "ninja": None}},
     {"id": "s7", "chapter": 3, "name": "Thunder on the Ridge", "region": "Rocky Pass",
      "enemies": [{"template_id": "spark", "level": 9}, {"template_id": "raijin", "level": 8}],
-     "rewards": {"ryo": 340, "exp": 135}, "first_clear": {"ryo": 500, "ninja": "terra"}},
+     "rewards": {"ryo": 340, "exp": 135}, "first_clear": {"ryo": 500, "ninja": "spark", "items": {"exp_tome_minor": 3}}},
     {"id": "s8", "chapter": 3, "name": "Eye of the Storm", "region": "Howling Cliffs",
      "enemies": [{"template_id": "gale", "level": 10}, {"template_id": "zephyr", "level": 9}, {"template_id": "spark", "level": 9}],
      "rewards": {"ryo": 380, "exp": 160}, "first_clear": {"ryo": 600, "ninja": None}},
     {"id": "s9", "chapter": 3, "name": "The Storm Herald", "region": "Howling Cliffs",
      "enemies": [{"template_id": "gale", "level": 13}, {"template_id": "raijin", "level": 12}],
-     "rewards": {"ryo": 430, "exp": 185}, "first_clear": {"ryo": 700, "ninja": "gale"}},
+     "rewards": {"ryo": 430, "exp": 185}, "first_clear": {"ryo": 700, "ninja": None, "items": {"summon_ticket": 1, "exp_tome_greater": 2, "ascension_crystal": 1}}},
     {"id": "s10", "chapter": 4, "name": "Shadows Gather", "region": "Forsaken Shrine",
      "enemies": [{"template_id": "shade", "level": 14}, {"template_id": "raijin", "level": 13}, {"template_id": "ember", "level": 13}],
      "rewards": {"ryo": 500, "exp": 220}, "first_clear": {"ryo": 800, "ninja": None}},
     {"id": "s11", "chapter": 4, "name": "Light Against Dark", "region": "Forsaken Shrine",
      "enemies": [{"template_id": "lumina", "level": 16}, {"template_id": "shade", "level": 15}],
-     "rewards": {"ryo": 600, "exp": 260}, "first_clear": {"ryo": 900, "ninja": "lumina"}},
+     "rewards": {"ryo": 600, "exp": 260}, "first_clear": {"ryo": 900, "ninja": None, "items": {"summon_ticket": 1, "ascension_crystal": 3, "exp_tome_greater": 3}}},
     {"id": "s12", "chapter": 4, "name": "The Hollow Blade", "region": "Forsaken Shrine",
      "enemies": [{"template_id": "shade", "level": 18}, {"template_id": "lumina", "level": 17}, {"template_id": "gale", "level": 16}],
-     "rewards": {"ryo": 800, "exp": 320}, "first_clear": {"ryo": 1500, "ninja": "shade"}},
+     "rewards": {"ryo": 800, "exp": 320}, "first_clear": {"ryo": 1500, "ninja": None, "items": {"summon_ticket": 2, "ascension_crystal": 5, "exp_tome_ancient": 1}}},
 ]
 
-STAGES_BY_ID = {s["id"]: s for s in STAGES}
+_CURATED_STAGES_BY_ID = {s["id"]: s for s in _CURATED_STAGES}
 
 # ---------------------------------------------------------------------------
 # Scalable stage architecture — s1-s12 above are the curated Chapters 1-4.
@@ -677,21 +1386,46 @@ _CHAPTER_REGIONS = [
     "Withering Hollow", "Sunspire Sanctum", "Frozen Reliquary", "Voidglass Expanse",
     "Verdant Undercroft", "Obsidian Bastion",
 ]
+# Regions for the hand-authored Chapters 1-4 — used by the procedural stage
+# filler so the generated stages 4+ in those chapters stay in-step with the
+# curated first three instead of switching to the Chapter 5+ region pool.
+_CURATED_CHAPTER_REGIONS = {1: "Leaf Outskirts", 2: "Misty Woods", 3: "Howling Cliffs", 4: "Forsaken Shrine"}
 
 
 def _rarity_band_for_chapter(chapter: int) -> list:
-    """Which rarity tiers a chapter's regular (non-boss) enemies are drawn from."""
+    """Which rarity tiers a chapter's regular (non-boss) enemies are drawn from.
+    Scales gradually: Chapters 1-3 stay R only (approachable), 4-6 add SR,
+    7-10 introduce SSR, 11+ see UR, and very late chapters see GR enemies."""
     order = ["N", "R", "SR", "SSR", "UR", "GR", "LR", "MYTHIC"]
-    # every 2 chapters, the band creeps up one tier; caps at GR for regular mobs
-    lo = min(5, max(0, (chapter - 1) // 2))
-    hi = min(6, lo + 2)
-    return order[lo:hi + 1]
+    if chapter <= 3:
+        return ["R"]
+    elif chapter <= 6:
+        return ["R", "SR"]
+    elif chapter <= 10:
+        return ["SR", "SSR"]
+    elif chapter <= 15:
+        return ["SSR", "UR"]
+    elif chapter <= 25:
+        return ["UR", "GR"]
+    else:
+        return ["GR", "LR", "MYTHIC"]
 
 
 def _boss_rarity_for_chapter(chapter: int) -> list:
-    order = ["SSR", "UR", "GR", "LR", "MYTHIC"]
-    idx = min(len(order) - 1, max(0, (chapter - 4) // 2))
-    return order[idx:idx + 2] or [order[-1]]
+    """Boss rarity scales more aggressively than regular mobs — bosses are
+    always at least one tier above the regular enemy band."""
+    if chapter <= 3:
+        return ["R", "SR"]
+    elif chapter <= 6:
+        return ["SR", "SSR"]
+    elif chapter <= 10:
+        return ["SSR", "UR"]
+    elif chapter <= 15:
+        return ["UR", "GR"]
+    elif chapter <= 25:
+        return ["GR", "LR"]
+    else:
+        return ["LR", "MYTHIC"]
 
 
 # Reusable boss-phase framework — a mega boss is never just a bigger HP bar.
@@ -718,7 +1452,83 @@ BOSS_MECHANICS = {
         "summons_adds_at_pct": 40,
         "immune_to": ["poison"],
     },
+    "tsukuyomi_dreamlord": {
+        "name": "Dreamlord's Descent",
+        "phases": [
+            {"hp_above": 60, "behavior": "normal", "atk_mult": 1.15, "spd_mult": 1.0},
+            {"hp_between": [25, 60], "behavior": "empowered", "atk_mult": 1.45, "spd_mult": 1.35, "shield_pct": 15},
+            {"hp_below": 25, "behavior": "desperation", "atk_mult": 2.0, "spd_mult": 1.5, "shield_pct": 25, "lifesteal_pct": 15},
+        ],
+        "summons_adds_at_pct": 50,
+        "immune_to": ["stun", "freeze"],
+    },
 }
+
+
+def _enemy_gear_bonuses(chapter: int, is_boss: bool, stage_rng) -> dict:
+    """Legacy gear bonus — kept for backward compatibility with any code
+    that still calls it directly. New enemy generation uses the centralized
+    enemy_progression system which computes REAL gear stats from actual
+    gear pieces, enhancement levels, set bonuses, and crystals."""
+    # Delegate to the progression system for consistent values
+    from enemy_progression import get_enemy_progression, compute_enemy_gear_bonus
+    prog = get_enemy_progression(
+        mode="campaign", chapter=chapter, is_boss=is_boss,
+        base_level=max(1, chapter * 5),
+    )
+    # Return only the pct portion for backward-compatible callers
+    bonus = compute_enemy_gear_bonus(prog, {"id": "_legacy", "rarity": "R", "role": "Attacker"})
+    return {k: v for k, v in bonus.items() if k.endswith("_pct")}
+
+
+def _build_enemy_team(chapter, candidates, pool_by_rarity, stage_rng, count, base_level, stage_i=1) -> list:
+    """Build an enemy team with intelligent composition that scales with
+    chapter progression. Early chapters use random attackers; mid/late
+    chapters form synergistic teams with tanks, healers, supports, and
+    damage dealers. Progression enrichment is deferred to API call time
+    via enrich_stage_enemies() to avoid circular imports at module load."""
+    if chapter <= 3 or count <= 1:
+        return [{"template_id": stage_rng.choice(candidates), "level": base_level + stage_rng.randint(0, 2)} for _ in range(count)]
+
+    by_role = {}
+    for tid in candidates:
+        tmpl = CATALOG_BY_ID.get(tid)
+        if not tmpl:
+            continue
+        by_role.setdefault(tmpl["role"], []).append(tid)
+
+    tanks = by_role.get("Tank", []) or by_role.get("Bruiser", []) or candidates
+    healers = by_role.get("Healer", []) or by_role.get("Support", []) or []
+    supports = by_role.get("Support", []) or by_role.get("Control", []) or []
+    damage = by_role.get("Attacker", []) or by_role.get("Assassin", []) or by_role.get("Mage", []) or candidates
+    control = by_role.get("Control", []) or by_role.get("Mage", []) or []
+
+    raw = []
+    if count >= 3 and chapter >= 7:
+        raw.append({"template_id": stage_rng.choice(tanks), "level": base_level + stage_rng.randint(0, 2)})
+        if healers and chapter >= 10:
+            raw.append({"template_id": stage_rng.choice(healers), "level": base_level + stage_rng.randint(0, 1)})
+        elif supports:
+            raw.append({"template_id": stage_rng.choice(supports), "level": base_level + stage_rng.randint(0, 1)})
+        else:
+            raw.append({"template_id": stage_rng.choice(damage), "level": base_level + stage_rng.randint(0, 2)})
+        for _ in range(count - 2):
+            if chapter >= 15 and control and stage_rng.random() > 0.6:
+                raw.append({"template_id": stage_rng.choice(control), "level": base_level + stage_rng.randint(0, 2)})
+            else:
+                raw.append({"template_id": stage_rng.choice(damage), "level": base_level + stage_rng.randint(0, 2)})
+    elif count >= 2 and chapter >= 5:
+        raw.append({"template_id": stage_rng.choice(damage), "level": base_level + stage_rng.randint(0, 2)})
+        if tanks and stage_rng.random() > 0.4:
+            raw.append({"template_id": stage_rng.choice(tanks), "level": base_level + stage_rng.randint(0, 2)})
+        else:
+            raw.append({"template_id": stage_rng.choice(damage), "level": base_level + stage_rng.randint(0, 2)})
+        for _ in range(count - 2):
+            raw.append({"template_id": stage_rng.choice(candidates), "level": base_level + stage_rng.randint(0, 2)})
+    else:
+        raw = [{"template_id": stage_rng.choice(candidates), "level": base_level + stage_rng.randint(0, 2)} for _ in range(count)]
+
+    return raw
 
 
 def _build_boss_stage(sid, chapter, region, base_level, candidates, pool_by_rarity, stage_rng) -> dict:
@@ -726,7 +1536,16 @@ def _build_boss_stage(sid, chapter, region, base_level, candidates, pool_by_rari
     boss_candidates = [tid for r in boss_band for tid in pool_by_rarity.get(r, [])] or candidates
     boss_tid = stage_rng.choice(boss_candidates)
     mech_id = "sealed_titan" if chapter % 2 == 0 else "abyssal_warden"
-    enemies = [{"template_id": boss_tid, "level": round(base_level * 1.6)}]
+    boss_level_mult = 1.6 if chapter <= 5 else (1.8 + (chapter - 5) * 0.03)
+    boss_level = round(base_level * boss_level_mult)
+    enemies = [{"template_id": boss_tid, "level": boss_level}]
+    if chapter >= 8:
+        add_band = _rarity_band_for_chapter(chapter)
+        add_candidates = [tid for r in add_band for tid in pool_by_rarity.get(r, [])] or candidates
+        add_count = min(2, 1 + (chapter - 8) // 5)
+        add_level = round(boss_level * 0.85)
+        for _ in range(add_count):
+            enemies.append({"template_id": stage_rng.choice(add_candidates), "level": add_level})
     return {
         "id": sid, "chapter": chapter, "name": f"{CATALOG_BY_ID[boss_tid]['name']}'s Last Stand",
         "region": region, "enemies": enemies, "is_boss": True,
@@ -738,7 +1557,7 @@ def _build_boss_stage(sid, chapter, region, base_level, candidates, pool_by_rari
 
 def _build_normal_stage(sid, chapter, i, region, base_level, candidates, stage_rng) -> dict:
     count = min(3, 2 + i // 3)
-    enemies = [{"template_id": stage_rng.choice(candidates), "level": base_level + stage_rng.randint(0, 2)} for _ in range(count)]
+    enemies = _build_enemy_team(chapter, candidates, {}, stage_rng, count, base_level, stage_i=i)
     return {
         "id": sid, "chapter": chapter, "name": f"{region} Skirmish {i}",
         "region": region, "enemies": enemies, "is_boss": False,
@@ -747,23 +1566,37 @@ def _build_normal_stage(sid, chapter, i, region, base_level, candidates, stage_r
     }
 
 
-def generate_campaign_stages(start_chapter: int, end_chapter: int, stages_per_chapter: int = 6) -> list:
+def generate_campaign_stages(start_chapter: int, end_chapter: int, stages_per_chapter: int = 6, start_i: int = 1) -> list:
     """Procedurally builds stage definitions for any chapter range. Designed
     to scale to hundreds/thousands of stages without hand-authored data or
-    UI changes — Campaign/Roster already render whatever this returns."""
+    UI changes — Campaign/Roster already render whatever this returns.
+    `start_i` lets a chapter be partially filled (used to top up the curated
+    Chapters 1-4 from stage 4 up to `stages_per_chapter`)."""
     out = []
     pool_by_rarity = {}
     for tid, t in CATALOG_BY_ID.items():
         pool_by_rarity.setdefault(t["rarity"], []).append(tid)
 
     for chapter in range(start_chapter, end_chapter + 1):
-        region = _CHAPTER_REGIONS[(chapter - 1) % len(_CHAPTER_REGIONS)]
+        region = _CURATED_CHAPTER_REGIONS.get(chapter) or _CHAPTER_REGIONS[(chapter - 1) % len(_CHAPTER_REGIONS)]
         band = _rarity_band_for_chapter(chapter)
         candidates = [tid for r in band for tid in pool_by_rarity.get(r, [])] or list(CATALOG_BY_ID.keys())
-        for i in range(1, stages_per_chapter + 1):
+        for i in range(start_i, stages_per_chapter + 1):
             is_boss = i == stages_per_chapter
             sid = f"s{12 + (chapter - start_chapter) * stages_per_chapter + i}" if start_chapter > 4 else f"c{chapter}_{i}"
-            base_level = chapter * 5 + i
+            # Difficulty curve:
+            #   Chapters 1-3: gentle — player feels powerful, fast progress
+            #   Chapters 4-8: moderate ramp — evolution & better teams needed
+            #   Chapters 9-15: steeper — gear, team composition matter
+            #   Chapter 16+: demanding — optimization, transformation, elements
+            if chapter <= 4:
+                base_level = (chapter + i + (chapter - 1) * 3)
+            elif chapter <= 8:
+                base_level = (chapter * 5 + i + (chapter - 4) * 3)
+            elif chapter <= 15:
+                base_level = (chapter * 6 + i + (chapter - 8) * 5)
+            else:
+                base_level = (chapter * 7 + i + (chapter - 15) * 8)
             stage_rng = random.Random((chapter * 1000 + i))
             if is_boss:
                 stage = _build_boss_stage(sid, chapter, region, base_level, candidates, pool_by_rarity, stage_rng)
@@ -773,10 +1606,16 @@ def generate_campaign_stages(start_chapter: int, end_chapter: int, stages_per_ch
     return out
 
 
-# Currently generate Chapters 5-8 (24 more stages) as the next content slice.
-# Calling generate_campaign_stages(9, 100) later scales the campaign further
-# with zero additional hand-authored data or UI work.
-STAGES.extend(generate_campaign_stages(5, 100, stages_per_chapter=6))
+# Assemble the full stage list. Curated Chapters 1-4 keep their hand-authored
+# first three stages (names, regions, first-clear ninja rewards intact) and
+# are topped up to 12 stages each with procedurally generated stages 4-12.
+# Chapters 5+ are fully procedural — every chapter ends up with 12 stages
+# (within the 10-20 per-chapter target).
+STAGES = []
+for _ch in range(1, 5):
+    STAGES.extend([s for s in _CURATED_STAGES if s["chapter"] == _ch])
+    STAGES.extend(generate_campaign_stages(_ch, _ch, stages_per_chapter=12, start_i=4))
+STAGES.extend(generate_campaign_stages(5, 100, stages_per_chapter=12))
 STAGES_BY_ID = {s["id"]: s for s in STAGES}
 
 # All stage ids grouped by chapter — used to detect "full chapter cleared"
@@ -784,6 +1623,50 @@ STAGES_BY_ID = {s["id"]: s for s in STAGES}
 STAGES_BY_CHAPTER = {}
 for _s in STAGES:
     STAGES_BY_CHAPTER.setdefault(_s["chapter"], []).append(_s["id"])
+
+
+def enrich_stage_enemies(stage: dict) -> dict:
+    """Enrich a stage's enemies with full RPG progression from the centralized
+    enemy_progression system. Called at API serve time (not module load) to
+    avoid circular imports. Adds evolved rarity, ascension, real gear stats,
+    skill rank, passive status, reforge, and combat modifiers to each enemy."""
+    from enemy_progression import get_enemy_progression, build_enemy, compute_enemy_stats
+    from combat_modifiers import assign_combat_modifiers
+    from boss_configs import get_boss_combat_modifiers
+    chapter = stage.get("chapter", 1)
+    is_boss = stage.get("is_boss", False)
+    boss_mechanic = stage.get("boss_mechanic")
+    enriched_enemies = []
+    for idx, e in enumerate(stage.get("enemies", [])):
+        # Skip already-enriched enemies (idempotent)
+        if "stats_override" in e:
+            enriched_enemies.append(e)
+            continue
+        tmpl = CATALOG_BY_ID.get(e.get("template_id"))
+        if not tmpl:
+            enriched_enemies.append(e)
+            continue
+        is_stage_boss = is_boss and idx == 0
+        prog = get_enemy_progression(
+            mode="campaign", chapter=chapter, stage=6,
+            is_boss=is_stage_boss,
+            base_level=e["level"],
+        )
+        built = build_enemy(tmpl, prog, is_boss=is_stage_boss)
+        built["level"] = e["level"]
+        built["progression"]["level"] = e["level"]
+        built["stats_override"] = compute_enemy_stats(tmpl, {**prog, "level": e["level"]})
+
+        # For boss stages with a boss mechanic, merge mechanic-based combat modifiers
+        if is_stage_boss and boss_mechanic:
+            mechanic_mods = get_boss_combat_modifiers(boss_mechanic)
+            if mechanic_mods:
+                existing_mods = built.get("combat_modifiers", {})
+                merged = {**existing_mods, **mechanic_mods}
+                built["combat_modifiers"] = merged
+
+        enriched_enemies.append(built)
+    return {**stage, "enemies": enriched_enemies}
 
 
 # ---------------------------------------------------------------------------
@@ -877,6 +1760,7 @@ ITEMS = {
     "exp_tome_ancient":  {"id": "exp_tome_ancient", "name": "Ancient EXP Tome", "type": "exp", "value": 6000, "icon": "book-open", "color": "#AB47BC", "desc": "Grants 6,000 EXP to a single hero."},
     "ascension_crystal": {"id": "ascension_crystal", "name": "Ascension Crystal", "type": "material", "value": 0, "icon": "gem", "color": "#00E5FF", "desc": "Spent to ascend a hero beyond its level cap."},
     "summon_ticket":     {"id": "summon_ticket", "name": "Summon Ticket", "type": "ticket", "value": 0, "icon": "ticket", "color": "#FFCA28", "desc": "Summons a hero for free, no Ryo required."},
+    "astral_sigil":      {"id": "astral_sigil", "name": "Astral Sigil", "type": "material", "value": 0, "icon": "sparkles", "color": "#64FFDA", "desc": "A rune of ascendant starlight. Consumed to transcend a hero's rarity tier toward GR."},
 }
 
 # (item_id, qty, weight) — rolled on each battle win.
@@ -912,15 +1796,30 @@ def level_cap(rarity: str, ascension: int) -> int:
     return min(HERO_MAX_LEVEL, 100 + ascension * ASCENSION_STEP)
 
 
+# ---------------------------------------------------------------------------
+# Centralized team slot unlock configuration.
+# Slots 1–3 are always available. Slot 4 unlocks at Lv.100, slot 5 at Lv.200.
+# 5 is the permanent maximum — no 6th player combat slot ever exists.
+# ---------------------------------------------------------------------------
+TEAM_SLOT_UNLOCKS = {4: 100, 5: 200}
+MAX_TEAM_SIZE = 5
+
+
 def max_team_size(level: int) -> int:
-    """Squad starts at 3 slots; unlocks a 4th at Lv.10 and a 5th at Lv.20 (max 5)."""
-    return min(5, 3 + max(0, level) // 10)
+    """Squad starts at 3 slots; unlocks 4th at Lv.100 and 5th at Lv.200 (max 5)."""
+    size = 3
+    for slot, req_level in sorted(TEAM_SLOT_UNLOCKS.items()):
+        if level >= req_level:
+            size = slot
+    return min(MAX_TEAM_SIZE, size)
 
 
 def next_slot_level(level: int) -> Optional[int]:
     """Player level at which the next squad slot unlocks, or None if maxed."""
-    cap = max_team_size(level)
-    return None if cap >= 5 else (cap - 2) * 10
+    for slot, req_level in sorted(TEAM_SLOT_UNLOCKS.items()):
+        if level < req_level:
+            return req_level
+    return None
 
 
 def max_level(rarity: str) -> int:
@@ -972,14 +1871,113 @@ def ascension_cost(rarity: str, ascension: int) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# Endless Spire (ascending tower) — scales forever, farmable on replay.
+# Endless Spire (ascending tower) — 1000 floors with phased progression.
 # ---------------------------------------------------------------------------
+SPIRE_MAX_FLOOR = 1000
+
+# Six progression phases. Each defines the enemy level band and stat
+# multiplier band for its floor range; the actual values are linearly
+# interpolated within the phase so transitions are smooth (no sudden walls).
+SPIRE_PHASES = [
+    # name,              min,  max,  lvl_s, lvl_e, mult_s, mult_e, reward_mult
+    ("Onboarding",         1,   50,     2,    30,    1.0,    1.3,   1.0),
+    ("Early Progression", 51,  150,    30,    70,    1.3,    1.8,   1.5),
+    ("Midgame",          151,  350,    70,   140,    1.8,    2.8,   2.5),
+    ("Advanced",         351,  600,   140,   220,    2.8,    4.5,   4.0),
+    ("Endgame",          601,  850,   220,   300,    4.5,    7.0,   6.0),
+    ("Ascendant",        851, 1000,   300,   380,    7.0,   10.0,   9.0),
+]
+
+# Gradual rarity probability per phase (sums to 1.0). Higher phases shift
+# toward rarer enemies — but never jumps all-at-once; the interpolation
+# between phases blends the probabilities smoothly.
+SPIRE_RARITY_PROBS = [
+    {"R": 0.70, "SR": 0.25, "SSR": 0.05, "UR": 0.00, "GR": 0.00},  # 1 Onboarding
+    {"R": 0.35, "SR": 0.40, "SSR": 0.20, "UR": 0.05, "GR": 0.00},  # 2 Early
+    {"R": 0.10, "SR": 0.25, "SSR": 0.35, "UR": 0.25, "GR": 0.05},  # 3 Midgame
+    {"R": 0.00, "SR": 0.10, "SSR": 0.25, "UR": 0.40, "GR": 0.25},  # 4 Advanced
+    {"R": 0.00, "SR": 0.00, "SSR": 0.15, "UR": 0.35, "GR": 0.50},  # 5 Endgame
+    {"R": 0.00, "SR": 0.00, "SSR": 0.05, "UR": 0.25, "GR": 0.70},  # 6 Ascendant
+]
+
+# Boss floors: 10, 25, 50, 75, 100, then every 50 up to 1000.
+SPIRE_BOSS_FLOORS = frozenset(
+    {10, 25, 50, 75, 100} | {f for f in range(150, 1001, 50)}
+)
+# Major milestone floors with special rewards.
+SPIRE_MILESTONE_FLOORS = frozenset({100, 250, 500, 750, 1000})
+
+
+def _spire_phase_for(floor: int) -> int:
+    """Returns the 0-based phase index for a floor (clamped to 0-5)."""
+    for i, (_, lo, hi, *_rest) in enumerate(SPIRE_PHASES):
+        if lo <= floor <= hi:
+            return i
+    return len(SPIRE_PHASES) - 1
+
+
+def _spire_lerp(floor: int, phase_idx: int, start: float, end: float) -> float:
+    """Linear interpolation of a value within a phase, based on floor."""
+    _, lo, hi, *_ = SPIRE_PHASES[phase_idx]
+    t = (floor - lo) / max(1, hi - lo)
+    return start + t * (end - start)
+
+
+def spire_floor_config(floor: int) -> dict:
+    """Deterministic procedural config for a single Spire floor. All tuning
+    constants are centralized above so the curve can be adjusted in one place."""
+    floor = max(1, min(floor, SPIRE_MAX_FLOOR))
+    pi = _spire_phase_for(floor)
+    name, lo, hi, lvl_s, lvl_e, mult_s, mult_e, reward_mult = SPIRE_PHASES[pi]
+
+    enemy_level = round(_spire_lerp(floor, pi, lvl_s, lvl_e))
+    stat_mult = round(_spire_lerp(floor, pi, mult_s, mult_e), 3)
+    is_boss = floor in SPIRE_BOSS_FLOORS
+    is_milestone = floor in SPIRE_MILESTONE_FLOORS
+    team_size = 3 if floor >= 10 else 2
+
+    # Blend rarity probabilities between the current and next phase for a
+    # smooth transition (weighted by how far through the phase we are).
+    _, plo, phi, *_ = SPIRE_PHASES[pi]
+    t = (floor - plo) / max(1, phi - plo)
+    probs_here = SPIRE_RARITY_PROBS[pi]
+    probs_next = SPIRE_RARITY_PROBS[min(pi + 1, len(SPIRE_RARITY_PROBS) - 1)]
+    rarity_probs = {r: round(probs_here[r] * (1 - t) + probs_next[r] * t, 4)
+                    for r in probs_here}
+
+    return {
+        "floor": floor,
+        "phase": name,
+        "phase_idx": pi + 1,
+        "enemy_level": enemy_level,
+        "stat_mult": stat_mult,
+        "rarity_probs": rarity_probs,
+        "team_size": team_size,
+        "is_boss": is_boss,
+        "is_milestone": is_milestone,
+        "reward_mult": reward_mult,
+    }
+
+
 def spire_rewards(floor: int, advancing: bool) -> dict:
-    boss = floor % 5 == 0
-    ryo = 120 + floor * 35
-    hero_exp = 40 + floor * 12
+    cfg = spire_floor_config(floor)
+    base_ryo = 100 + floor * 25
+    base_exp = 30 + floor * 10
+    rm = cfg["reward_mult"]
+    boss = cfg["is_boss"]
+    milestone = cfg["is_milestone"]
+
+    ryo = round(base_ryo * rm)
+    hero_exp = round(base_exp * rm)
+    if boss:
+        ryo = round(ryo * 1.5)
+        hero_exp = round(hero_exp * 1.5)
+
     if advancing:
-        if boss:
+        if milestone:
+            items = {"ascension_crystal": 5, "summon_ticket": 3,
+                     "exp_tome_greater": 3, "lunar_essence": 1}
+        elif boss:
             items = {"ascension_crystal": 2, "summon_ticket": 1, "exp_tome_greater": 1}
         else:
             items = {"exp_tome_minor": 2}
@@ -989,7 +1987,8 @@ def spire_rewards(floor: int, advancing: bool) -> dict:
         ryo = round(ryo * 0.4)
         hero_exp = round(hero_exp * 0.4)
         items = {"exp_tome_minor": 1}
-    return {"ryo": ryo, "hero_exp_base": hero_exp, "items": items, "boss": boss}
+    return {"ryo": ryo, "hero_exp_base": hero_exp, "items": items,
+            "boss": boss, "milestone": milestone}
 
 
 # ---------------------------------------------------------------------------
@@ -1142,8 +2141,9 @@ GEM_ENERGY_REFILL_MIN_COST = 15
 ARENA_WIN_MILESTONE_EVERY = 5      # every 5th Arena win
 ARENA_WIN_MILESTONE_GEMS = 20
 
-SPIRE_FLOOR_MILESTONE_EVERY = 5    # every 5th floor actually advanced
-SPIRE_FLOOR_MILESTONE_GEMS_BASE = 15
+# Spire gem rewards: boss floors give gems; major milestones give big bonuses.
+SPIRE_BOSS_GEMS_BASE = 30
+SPIRE_MILESTONE_GEMS_BASE = 200
 
 
 def first_clear_gems(chapter: int) -> int:
@@ -1185,11 +2185,127 @@ def fresh_login_state() -> dict:
 # on top at runtime so they become fully playable (summon, battle, gallery).
 # ---------------------------------------------------------------------------
 ELEMENTS = list(ELEMENT_ADVANTAGE.keys())
-RARITIES = ["R", "SR", "SSR", "UR", "GR"]
+RARITIES = ["R", "SR", "SSR", "UR", "LR", "GR"]
 
 STATIC_CATALOG = [dict(n) for n in NINJA_CATALOG]
 _CUSTOM_HEROES = []
 _PORTRAIT_OVERRIDES = {}
+_HERO_OVERRIDES = {}
+
+
+# ---------------------------------------------------------------------------
+# Skill Description Generator — produces clean, player-facing descriptions
+# that replace internal effect terminology (atk_down, curse_dot, etc.) with
+# readable text ("reduce ATK by 20% for 2 turns").
+# ---------------------------------------------------------------------------
+_MAGIC_ROLES = {"Mage", "Healer", "Support", "Control"}
+
+_EFFECT_LABELS = {
+    "burn":        lambda e: f"{_chance(e)}chance to Burn",
+    "poison":      lambda e: f"{_chance(e)}chance to Poison",
+    "bleed":       lambda e: f"{_chance(e)}chance to Bleed",
+    "stun":        lambda e: f"{_chance(e)}chance to Stun for {_dur(e)} turn(s)",
+    "freeze":      lambda e: f"{_chance(e)}chance to Freeze for {_dur(e)} turn(s)",
+    "atk_down":    lambda e: f"{_chance(e)}chance to reduce ATK by {e.get('value', 0)}% for {_dur(e)} turns",
+    "def_down":    lambda e: f"{_chance(e)}chance to reduce DEF by {e.get('value', 0)}% for {_dur(e)} turns",
+    "shock":       lambda e: f"{_chance(e)}chance to Shock",
+    "extra_turn":  lambda e: f"{_chance(e)}chance to act again",
+    "regen":       lambda e: f"Regen {e.get('value', 10)}% HP/turn for {_dur(e)} turns",
+    "immunity":    lambda e: f"Immunity for {_dur(e)} turns",
+    "evade":       lambda e: f"{e.get('value', 30)}% Evade for {_dur(e)} turns",
+    "def_up":      lambda e: f"DEF Up {e.get('value', 20)}% for {_dur(e)} turns",
+    "atk_up":      lambda e: f"ATK Up {e.get('value', 20)}% for {_dur(e)} turns",
+    "spd_up":      lambda e: f"SPD Up {e.get('value', 15)}% for {_dur(e)} turns",
+    "team_atk_up": lambda e: f"Team ATK Up {e.get('value', 20)}% for {_dur(e)} turns",
+    "team_def_up": lambda e: f"Team DEF Up {e.get('value', 15)}% for {_dur(e)} turns",
+    "taunt":       lambda e: f"Taunt for {_dur(e)} turns",
+    "damage_reflect": lambda e: f"Damage Reflect {e.get('value', 20)}% for {_dur(e)} turns",
+    "cleanse":     lambda e: "Cleanse debuffs",
+    "dispel":      lambda e: "Dispel buffs",
+    "revive_ally": lambda e: f"Revive ally at {e.get('hp_pct', 30)}% HP",
+}
+
+
+def _chance(e):
+    c = e.get("chance", 100)
+    return f"{c}% " if c < 100 else ""
+
+
+def _dur(e):
+    return e.get("duration", 2)
+
+
+def _skill_description(jutsu, role):
+    """Generate a clean, player-facing description from jutsu data."""
+    jtype = jutsu.get("type", "attack")
+    power = jutsu.get("power", 0)
+    is_magic = role in _MAGIC_ROLES
+    dmg_type = "Magic" if is_magic else "Physical"
+    effects = jutsu.get("effects", [])
+
+    parts = []
+
+    if jtype in ("attack", "aoe"):
+        parts.append(f"{power}% {dmg_type} Damage")
+    elif jtype == "heal":
+        parts.append(f"Restore HP ({power}% ATK)")
+    elif jtype == "aoe_heal":
+        parts.append(f"Restore HP to all allies ({power}% ATK)")
+    elif jtype == "shield":
+        parts.append(f"Grant Shield ({power}% DEF)")
+    elif jtype == "taunt":
+        parts.append("Taunt enemies")
+    elif jtype == "team_buff":
+        parts.append("Grant team buffs")
+    elif jtype == "cleanse":
+        parts.append("Cleanse debuffs")
+    elif jtype == "revive":
+        parts.append("Revive a fallen ally")
+    else:
+        parts.append(f"{power}% {dmg_type} Damage")
+
+    # DEF penetration on the jutsu itself
+    pen = jutsu.get("def_penetration", 0)
+    if pen:
+        parts.append(f"+ {pen}% DEF Penetration")
+
+    # Effect suffixes
+    for eff in effects:
+        et = eff.get("type", "")
+        label_fn = _EFFECT_LABELS.get(et)
+        if label_fn:
+            parts.append(f"+ {label_fn(eff)}")
+
+    return " ".join(parts)
+
+
+def _finalize_kit(n):
+    """Ensure every hero has a separate automatic signature passive and that
+    GR heroes carry an Ascendant active skill. Passive abilities are deliberately
+    kept OUT of jutsus so they can never appear as selectable battle commands."""
+    jutsus = n.get("jutsus")
+    if not jutsus or not n.get("id"):
+        return
+    role = n.get("role", "Attacker")
+    element = n.get("element", "Fire")
+    # Regenerate clean player-facing skill descriptions
+    for j in jutsus:
+        j["description"] = _skill_description(j, role)
+    # Legacy safety: remove any passive accidentally stored as a selectable jutsu.
+    n["jutsus"] = [j for j in jutsus if j.get("type") != "passive"]
+    jutsus = n["jutsus"]
+    if n.get("rarity") == "GR" and not any(j.get("ascendant") for j in jutsus):
+        first = n.get("name", "Hero").split(" ")[0]
+        asc_type = "heal" if role in ("Support", "Healer") else "aoe"
+        jutsus.append({
+            "id": f"{n['id']}_asc", "name": f"{first}'s Ascension", "type": asc_type,
+            "power": 260 if asc_type == "aoe" else 270,
+            "chakra_cost": 115, "chakra_gain": 0, "element": element,
+            "ascendant": True,
+            "description": f"An ascendant {element.lower()} surge — {first}'s ultimate expression of power, unique to GR heroes.",
+        })
+    if "passive" not in n:
+        n["passive"] = hero_skills.get_hero_passive(n["id"], role)
 
 
 def _rebuild_catalog():
@@ -1198,14 +2314,27 @@ def _rebuild_catalog():
     for n in merged:
         if n["id"] in _PORTRAIT_OVERRIDES:
             n["portrait"] = _PORTRAIT_OVERRIDES[n["id"]]
+        if n["id"] in _HERO_OVERRIDES:
+            n.update(_HERO_OVERRIDES[n["id"]])
+        _finalize_kit(n)
     NINJA_CATALOG = merged
     CATALOG_BY_ID = {n["id"]: n for n in merged}
+    # Re-merge nightmare boss templates so stat lookups survive catalog rebuilds,
+    # applying any admin portrait/field overrides on top of the static template.
+    for _nb in NIGHTMARE_BOSS_BY_ID.values():
+        nb = dict(_nb)
+        if nb["id"] in _PORTRAIT_OVERRIDES:
+            nb["portrait"] = _PORTRAIT_OVERRIDES[nb["id"]]
+        if nb["id"] in _HERO_OVERRIDES:
+            nb.update(_HERO_OVERRIDES[nb["id"]])
+        CATALOG_BY_ID[nb["id"]] = nb
 
 
-def load_dynamic(custom_heroes, overrides):
-    global _CUSTOM_HEROES, _PORTRAIT_OVERRIDES
+def load_dynamic(custom_heroes, overrides, hero_overrides=None):
+    global _CUSTOM_HEROES, _PORTRAIT_OVERRIDES, _HERO_OVERRIDES
     _CUSTOM_HEROES = [dict(h) for h in (custom_heroes or [])]
     _PORTRAIT_OVERRIDES = dict(overrides or {})
+    _HERO_OVERRIDES = dict(hero_overrides or {})
     _rebuild_catalog()
 
 
@@ -1219,6 +2348,7 @@ def remove_custom_hero(hid):
     global _CUSTOM_HEROES
     _CUSTOM_HEROES = [h for h in _CUSTOM_HEROES if h["id"] != hid]
     _PORTRAIT_OVERRIDES.pop(hid, None)
+    _HERO_OVERRIDES.pop(hid, None)
     _rebuild_catalog()
 
 
@@ -1231,6 +2361,23 @@ def clear_portrait_override(template_id):
     """Remove a static hero's portrait override, restoring its original art."""
     if template_id in _PORTRAIT_OVERRIDES:
         _PORTRAIT_OVERRIDES.pop(template_id, None)
+        _rebuild_catalog()
+        return True
+    return False
+
+
+def set_hero_override(template_id, fields):
+    """Apply field-level overrides to a static hero (name, rarity, element,
+    role, jutsus, base_stats, etc). The override is merged on top of the
+    static catalog entry at rebuild time."""
+    _HERO_OVERRIDES[template_id] = {**_HERO_OVERRIDES.get(template_id, {}), **fields}
+    _rebuild_catalog()
+
+
+def clear_hero_override(template_id):
+    """Remove all overrides for a static hero, restoring its original values."""
+    if template_id in _HERO_OVERRIDES:
+        _HERO_OVERRIDES.pop(template_id, None)
         _rebuild_catalog()
         return True
     return False
@@ -1274,6 +2421,15 @@ ITEMS.update({
     "blueprint_armor":     {"id": "blueprint_armor", "name": "Armor Blueprint", "type": "blueprint", "value": 0, "icon": "scroll", "color": "#29B6F6", "desc": "Craft armor at the Forge."},
     "blueprint_accessory": {"id": "blueprint_accessory", "name": "Accessory Blueprint", "type": "blueprint", "value": 0, "icon": "scroll", "color": "#00E676", "desc": "Craft an accessory at the Forge."},
     "blueprint_relic":     {"id": "blueprint_relic", "name": "Relic Blueprint", "type": "blueprint", "value": 0, "icon": "scroll", "color": "#FFC857", "desc": "Craft a relic at the Forge."},
+    # --- Elemental Ascension Materials (consumed when ascending rarity tiers).
+    # Architecture is in place; required only once progression.ELEMENTAL_ESSENCE_ENABLED is True.
+    "fire_essence":      {"id": "fire_essence", "name": "Fire Essence", "type": "material", "value": 0, "icon": "flame", "color": "#FF5722", "desc": "Condensed flame. A future ascension material for Fire heroes."},
+    "water_essence":     {"id": "water_essence", "name": "Water Essence", "type": "material", "value": 0, "icon": "droplet", "color": "#29B6F6", "desc": "Condensed tide. A future ascension material for Water heroes."},
+    "earth_essence":     {"id": "earth_essence", "name": "Earth Essence", "type": "material", "value": 0, "icon": "mountain", "color": "#A1887F", "desc": "Condensed stone. A future ascension material for Earth heroes."},
+    "wind_essence":      {"id": "wind_essence", "name": "Wind Essence", "type": "material", "value": 0, "icon": "wind", "color": "#00E676", "desc": "Condensed gale. A future ascension material for Wind heroes."},
+    "lightning_essence": {"id": "lightning_essence", "name": "Lightning Essence", "type": "material", "value": 0, "icon": "zap", "color": "#FFCA28", "desc": "Condensed storm. A future ascension material for Lightning heroes."},
+    "light_essence":     {"id": "light_essence", "name": "Light Essence", "type": "material", "value": 0, "icon": "sun", "color": "#FFD54F", "desc": "Condensed radiance. A future ascension material for Light heroes."},
+    "dark_essence":      {"id": "dark_essence", "name": "Dark Essence", "type": "material", "value": 0, "icon": "moon", "color": "#7C4DFF", "desc": "Condensed shadow. A future ascension material for Dark heroes."},
 })
 
 # Battle drops now include crafting/evolution materials (long-term grind loops).
@@ -1286,7 +2442,7 @@ DROP_TABLE.extend([
 # Leveling — EXP tomes now also consume Ryo (gold) per use, standard for the
 # genre: gold + tomes are the dual cost of raw levels.
 # ---------------------------------------------------------------------------
-EXP_TOME_GOLD_COST = {"exp_tome_minor": 60, "exp_tome_greater": 260, "exp_tome_ancient": 1150}
+EXP_TOME_GOLD_COST = {"exp_tome_minor": 25, "exp_tome_greater": 110, "exp_tome_ancient": 500}
 
 # ---------------------------------------------------------------------------
 # Evolution (star breakthrough) — stars are gained ONLY through evolution.
@@ -1296,19 +2452,13 @@ EXP_TOME_GOLD_COST = {"exp_tome_minor": 60, "exp_tome_greater": 260, "exp_tome_a
 STAR_BONUS_PER_STAR = 0.18  # +18% HP/ATK/DEF per star beyond the 1st (big evolution payoff)
 
 
-def evolution_cost(rarity: str, current_star: int) -> dict:
+def evolution_cost(rarity: str, current_star: int, element: str = None):
     """Full cost to evolve a hero from `current_star` -> `current_star + 1`.
-    Stars 1-3: shards + ryo. Star 3->4 adds Evolution Essence. Star 4->5 and
-    5->6 add Celestial Cores on top."""
-    ri = RARITY_ORDER[rarity]
-    shards = round((40 + ri * 15) * (1 + 0.6 * (current_star - 1)))
-    ryo = 400 + current_star * 350 + ri * 150
-    items = {}
-    if current_star >= 3:
-        items["evo_essence"] = 2 + (current_star - 3) * 3 + ri
-    if current_star >= 4:
-        items["celestial_core"] = 1 + (current_star - 4) * 2
-    return {"shards": shards, "ryo": ryo, "items": items}
+    Delegates to the centralized progression config (per-rarity star caps +
+    rarity-aware shard/gold costs + material requirements). Returns None when
+    the hero is already at its rarity's star cap."""
+    import progression as _prog
+    return _prog.get_evolution_cost(rarity, current_star, element)
 
 
 # ---------------------------------------------------------------------------
@@ -1528,6 +2678,13 @@ TRIALS_BY_ID.update({t["id"]: t for t in DUNGEON_TRIALS})
 
 
 def dungeon_recommended_power(entry: dict) -> int:
+    """Recommended power for trial dungeons. Uses the full progression
+    power calculation when enemies have progression data, otherwise falls
+    back to the base ninja_power."""
+    from enemy_progression import team_recommended_power
+    has_progression = any("stats_override" in e for e in entry["enemies"])
+    if has_progression:
+        return team_recommended_power(entry["enemies"], CATALOG_BY_ID)
     return sum(ninja_power(e["template_id"], e["level"]) for e in entry["enemies"])
 
 
@@ -1539,9 +2696,10 @@ def dungeon_recommended_power(entry: dict) -> int:
 # ---------------------------------------------------------------------------
 MYTHIC_SOFT_PITY_START = 60
 MYTHIC_HARD_PITY = 90
-MYTHIC_SOFT_PITY_CEIL = 0.35     # ramped GR chance just before hard pity
+MYTHIC_SOFT_PITY_CEIL = 0.35     # ramped UR chance just before hard pity
 FEATURED_MYTHIC_5050 = 0.5
-TOP_RARITY = "GR"                # pinnacle tier + pity target
+TOP_RARITY = "UR"                # UR is the pity target; GR has NO pity (super rare)
+LR_HARD_PITY = 180               # LR pity — guaranteed LR by pull 180 (no soft pity)
 X10_GUARANTEE_RARITY = "SR"      # every x10 contains at least one SR or better
 GEAR_SUMMON_GEM_COST = 90
 GEAR_SUMMON_RATES = {"rare": 62, "epic": 30, "legendary": 8}
@@ -1555,16 +2713,17 @@ def summon_rates(currency: str = "gems") -> dict:
     counts = {}
     for t in CATALOG_BY_ID.values():
         counts[t["rarity"]] = counts.get(t["rarity"], 0) + 1
-    total = sum(weights[r] * c for r, c in counts.items())
+    total = sum(weights.get(r, 0) * c for r, c in counts.items())
     if total <= 0:
         return {}
-    return {r: round(weights[r] * c / total * 100, 3)
-            for r, c in sorted(counts.items(), key=lambda kv: RARITY_ORDER[kv[0]])}
+    return {r: round(weights.get(r, 0) * c / total * 100, 3)
+            for r, c in sorted(counts.items(), key=lambda kv: RARITY_ORDER.get(kv[0], 0))}
 
 
-def gr_chance(pull_number_since_last: int) -> float:
-    """Probability this GEM pull is GR (top tier) given the pity counter
-    (1-based pull number since the last GR)."""
+def pity_chance(pull_number_since_last: int) -> float:
+    """Probability this GEM pull is the pity target (UR) given the pity counter
+    (1-based pull number since the last UR). GR has no pity — it is only
+    obtainable through natural low-probability pulls from the summon pool."""
     base = (summon_rates("gems").get(TOP_RARITY, 0.05)) / 100
     n = pull_number_since_last
     if n >= MYTHIC_HARD_PITY:
@@ -1575,12 +2734,13 @@ def gr_chance(pull_number_since_last: int) -> float:
     return base
 
 
-# Backward-compatible alias
-mythic_chance = gr_chance
+# Backward-compatible aliases
+gr_chance = pity_chance
+mythic_chance = pity_chance
 
 
 def fresh_pity_state() -> dict:
-    return {"gr": 0, "featured_guarantee": False, "total_pulls": 0}
+    return {"ur": 0, "lr": 0, "featured_guarantee": False, "total_pulls": 0}
 
 
 
@@ -1598,6 +2758,7 @@ ITEMS.update({
     "spirit_dust":     {"id": "spirit_dust", "name": "Spirit Dust", "type": "material", "value": 0, "icon": "sparkles", "color": "#80DEEA", "desc": "Fuse 4 into Evolution Essence."},
     "evo_essence":     {"id": "evo_essence", "name": "Evolution Essence", "type": "material", "value": 0, "icon": "sparkles", "color": "#D500F9", "desc": "Rare material for high-tier hero evolution."},
     "celestial_core":  {"id": "celestial_core", "name": "Celestial Core", "type": "material", "value": 0, "icon": "gem", "color": "#FFC857", "desc": "The rarest evolution material — for the final stars."},
+    "boss_core":       {"id": "boss_core", "name": "Boss Core", "type": "material", "value": 0, "icon": "skull", "color": "#FF1744", "desc": "A core ripped from a defeated Boss Hunt boss. Required for the ultimate Transformation to GR."},
     "blueprint_weapon":    {"id": "blueprint_weapon", "name": "Weapon Blueprint", "type": "material", "value": 0, "icon": "sword", "color": "#FF7043", "desc": "Craft a random Weapon in the Forge."},
     "blueprint_armor":     {"id": "blueprint_armor", "name": "Armor Blueprint", "type": "material", "value": 0, "icon": "shield", "color": "#42A5F5", "desc": "Craft a random Armor in the Forge."},
     "blueprint_accessory": {"id": "blueprint_accessory", "name": "Accessory Blueprint", "type": "material", "value": 0, "icon": "gem", "color": "#26C6DA", "desc": "Craft a random Accessory in the Forge."},
@@ -1616,6 +2777,27 @@ ITEMS.update({
 # never the whole set), and supports a difficulty selector that slightly
 # raises the rare rate. Runs on the exact same client battle engine.
 # ===========================================================================
+
+# Centralized Tsukuyomi scaling configuration — tune progression here without
+# touching combat code. Level curve and gear bonuses ensure Stage 1 is the
+# weakest encounter and Stage 25 is the strongest, with all stats scaling.
+TSUKU_SCALING_CONFIG = {
+    "base_level": 10,               # Stage 1 base level
+    "level_per_stage": 20,           # Level increase per stage — ensures Stage N+1
+                                     # normal exceeds Stage N nightmare (2.6× mult).
+                                     # Stage 25 normal = 490, nightmare = 1274.
+    "gear_hp_per_stage": 5.0,       # HP gear bonus per stage index
+    "gear_atk_per_stage": 4.0,      # ATK gear bonus per stage index
+    "gear_def_per_stage": 3.5,      # DEF gear bonus per stage index
+    "gear_spd_per_stage": 2.0,      # SPD gear bonus per stage index
+    "adds_start_stage": 8,          # First add appears at this stage (normal diff)
+    "second_add_start_stage": 18,   # Second add appears at this stage (normal diff)
+}
+
+# Boss card drop chance from Tsukuyomi battles — super low per difficulty.
+# Nightmare bosses are NOT summonable; their cards can only be obtained here.
+TSUKUYOMI_CARD_DROP_CHANCE = {"normal": 0.005, "hard": 0.01, "nightmare": 0.015}
+
 TSUKUYOMI_DIFFICULTIES = [
     {"id": "normal",    "name": "Normal",    "power_mult": 1.0, "rate_bonus": 0.00, "reward_mult": 1.0, "color": "#00E5FF"},
     {"id": "hard",      "name": "Hard",      "power_mult": 1.7, "rate_bonus": 0.02, "reward_mult": 1.6, "color": "#FFCA28"},
@@ -1639,18 +2821,81 @@ _TSUKU_LORE = [
 ]
 
 
+# ---------------------------------------------------------------------------
+# Original Nightmare Boss Templates — 25 standalone boss enemies that are
+# NOT part of the playable hero roster. Each is an original dream-beast with
+# its own name, element, rarity, role, stats, and combat kit. Portraits
+# default to a placeholder; the admin panel can upload custom art per boss.
+# ---------------------------------------------------------------------------
+_NIGHTMARE_BOSS_DEFS = [
+    # id, name, element, rarity, role, lore
+    ("nm_hollow_spawn",    "Hollow Spawn",       "Dark",      "R",      "Assassin",  "A shapeless thing born from the first dream ever dreamt."),
+    ("nm_ash_revenant",    "Ash Revenant",       "Fire",      "R",      "Attacker",  "It rises from the cinders of burned-away memories."),
+    ("nm_tide_wraith",     "Tide Wraith",         "Water",     "R",      "Mage",      "A drowned soul that pulls dreamers into the deep dark."),
+    ("nm_gale_phantom",    "Gale Phantom",        "Wind",      "SR",     "Control",   "It howls through sleeping minds, scattering thoughts like leaves."),
+    ("nm_stone_husk",      "Stone Husk",          "Earth",     "SR",     "Tank",      "A petrified nightmare too heavy for the dream to dissolve."),
+    ("nm_spark_shade",     "Spark Shade",         "Lightning", "SR",     "Attacker",  "Flickering static that jolts dreamers into cold sweats."),
+    ("nm_moonlit_horror",  "Moonlit Horror",      "Dark",      "SSR",    "Assassin",  "It hunts in the pale glow of a moon that does not exist."),
+    ("nm_cinder_beast",    "Cinder Beast",        "Fire",      "SSR",    "Bruiser",   "A smouldering predator that feeds on the warmth of hope."),
+    ("nm_frost_terror",    "Frost Terror",        "Water",     "SSR",    "Mage",      "It freezes the blood of anyone who meets its gaze."),
+    ("nm_storm_nightmare", "Storm Nightmare",     "Wind",      "SSR",    "Control",   "A cyclone of regret that tears through the dreamscape."),
+    ("nm_iron_dread",      "Iron Dread",          "Earth",     "UR",     "Tank",      "An armored colossus forged from the weight of unspoken fears."),
+    ("nm_bolt_fiend",      "Bolt Fiend",          "Lightning", "UR",     "Attacker",  "A crackling demon that strikes faster than thought itself."),
+    ("nm_shadow_sovereign","Shadow Sovereign",    "Dark",      "UR",     "Assassin",  "It rules the space between dreams where nothing is real."),
+    ("nm_flame_calamity",  "Flame Calamity",      "Fire",      "UR",     "Mage",      "A living inferno that reduces dreams to white ash."),
+    ("nm_tide_leviathan",  "Tide Leviathan",       "Water",     "UR",     "Tank",      "A vast serpent that drowns entire dreamscapes in a single breath."),
+    ("nm_gale_apocalypse", "Gale Apocalypse",     "Wind",      "LR",     "Control",   "The final storm that unmade the first dreamer's mind."),
+    ("nm_earth_titan",     "Earth Titan",         "Earth",     "LR",     "Bruiser",   "A mountain given will, crushing dreamers beneath its tread."),
+    ("nm_lightning_god",   "Lightning God",       "Lightning", "LR",     "Attacker",  "A false deity of the dreamscape that smites with borrowed thunder."),
+    ("nm_dark_overlord",   "Dark Overlord",       "Dark",      "LR",     "Assassin",  "The tyrant of the nightmare realm, devourer of lucid minds."),
+    ("nm_solar_eclipse",   "Solar Eclipse",       "Light",     "LR",     "Support",   "A blotted sun that casts healing light into consuming shadow."),
+    ("nm_inferno_lord",    "Inferno Lord",        "Fire",      "GR",     "Mage",      "A crowned flame-king whose dreamscape burns for eternity."),
+    ("nm_abyss_queen",     "Abyss Queen",         "Water",     "GR",     "Healer",    "She mends nightmare-spawn with the cold of the deepest trench."),
+    ("nm_void_emperor",    "Void Emperor",        "Dark",      "GR",     "Control",   "An emptiness wearing a crown, commanding the silence between dreams."),
+    ("nm_celestial_dread", "Celestial Dread",    "Light",     "GR",     "Support",   "A fallen star that blesses nightmares with annihilating radiance."),
+    ("nm_eternal_nightmare","Eternal Nightmare", "Dark",      "MYTHIC", "Assassin",  "The final dream — the one from which no sleeper wakes."),
+]
+
+NIGHTMARE_BOSS_TEMPLATES = []
+for _hid, _name, _el, _rar, _role, _lore in _NIGHTMARE_BOSS_DEFS:
+    NIGHTMARE_BOSS_TEMPLATES.append({
+        "id": _hid, "name": _name, "title": _name, "element": _el, "rarity": _rar,
+        "role": _role, "lore": _lore, "base_stats": _hero_stats(_rar, _role),
+        "jutsus": _hero_jutsus(_hid, _name, _el, _rar, _role),
+        "passive": _passive_for(_hid, _role),
+        "portrait": "/heroes/_placeholder.webp",
+        "is_nightmare_boss": True,
+    })
+NIGHTMARE_BOSS_BY_ID = {t["id"]: t for t in NIGHTMARE_BOSS_TEMPLATES}
+
+# Merge nightmare boss templates into CATALOG_BY_ID so the progression /
+# stat-computation pipeline can resolve them by template_id. They are NOT
+# added to NINJA_CATALOG, so they never appear as summonable heroes.
+for _nb in NIGHTMARE_BOSS_TEMPLATES:
+    CATALOG_BY_ID[_nb["id"]] = _nb
+
+
 def _tsukuyomi_boss_defs() -> list:
-    ranked = sorted(CATALOG_BY_ID.values(), key=lambda t: (-RARITY_ORDER.get(t["rarity"], 0), t["name"]))
-    if not ranked:
+    # Use the original nightmare boss templates directly — these are
+    # standalone dream-beasts, NOT heroes from the playable roster.
+    templates = NIGHTMARE_BOSS_TEMPLATES
+    if not templates:
         return []
-    picks = [ranked[i % len(ranked)] for i in range(25)]
     set_keys = list(GEAR_SETS.keys())
-    all_ids = list(CATALOG_BY_ID.keys())
+    # Adds are sampled from the regular hero catalog for variety.
+    hero_ids = [hid for hid in CATALOG_BY_ID.keys() if not CATALOG_BY_ID[hid].get("is_nightmare_boss")]
     out = []
-    for i, t in enumerate(picks):
+    for i, t in enumerate(templates):
         idx = i + 1
         rng = _random.Random(7000 + idx)
-        adds = rng.sample(all_ids, min(2, len(all_ids)))
+        adds = rng.sample(hero_ids, min(2, len(hero_ids))) if hero_ids else []
+        cfg = TSUKU_SCALING_CONFIG
+        boss_gear = {
+            "hp_pct": round(cfg["gear_hp_per_stage"] * idx),
+            "atk_pct": round(cfg["gear_atk_per_stage"] * idx),
+            "def_pct": round(cfg["gear_def_per_stage"] * idx),
+            "spd_pct": round(cfg["gear_spd_per_stage"] * idx),
+        }
         out.append({
             "id": f"tsuku_{idx}",
             "index": idx,
@@ -1659,12 +2904,13 @@ def _tsukuyomi_boss_defs() -> list:
             "portrait": t["portrait"],
             "element": t["element"],
             "rarity": t["rarity"],
-            "base_level": 18 + i * 5,
-            "rare_chance": round(min(0.10, 0.05 + (i // 5) * 0.0125), 4),
+            "base_level": cfg["base_level"] + (idx - 1) * cfg["level_per_stage"],
+            "rare_chance": round(min(0.06, 0.01 + (i // 5) * 0.0125), 4),
             "gear_set": set_keys[i % len(set_keys)],
             "gear_set_name": GEAR_SETS[set_keys[i % len(set_keys)]]["name"],
             "gear_set_color": GEAR_SETS[set_keys[i % len(set_keys)]]["color"],
-            "boss_mechanic": "abyssal_warden" if i % 2 else "sealed_titan",
+            "boss_mechanic": "tsukuyomi_dreamlord",
+            "boss_gear": boss_gear,
             "adds": adds,
             "lore": _TSUKU_LORE[i % len(_TSUKU_LORE)],
         })
@@ -1674,21 +2920,115 @@ def _tsukuyomi_boss_defs() -> list:
 TSUKUYOMI_BOSSES = _tsukuyomi_boss_defs()
 TSUKUYOMI_BY_ID = {b["id"]: b for b in TSUKUYOMI_BOSSES}
 
+# Admin-managed portrait overrides for Tsukuyomi bosses (boss_id -> portrait URL).
+# When set, the override is used instead of the underlying hero template's portrait.
+_TSUKUYOMI_PORTRAIT_OVERRIDES: dict = {}
+
+
+def load_tsukuyomi_portraits(overrides: dict):
+    global _TSUKUYOMI_PORTRAIT_OVERRIDES
+    _TSUKUYOMI_PORTRAIT_OVERRIDES = dict(overrides or {})
+
+
+def set_tsukuyomi_portrait(boss_id: str, portrait: str):
+    _TSUKUYOMI_PORTRAIT_OVERRIDES[boss_id] = portrait
+
+
+def clear_tsukuyomi_portrait(boss_id: str) -> bool:
+    if boss_id in _TSUKUYOMI_PORTRAIT_OVERRIDES:
+        _TSUKUYOMI_PORTRAIT_OVERRIDES.pop(boss_id, None)
+        return True
+    return False
+
 
 def tsukuyomi_enemies(boss: dict, difficulty: str = "normal") -> list:
+    """Build Tsukuyomi enemy list with full RPG progression. Each enemy
+    receives evolved rarity, ascension, real gear, crystals, skill rank,
+    and passives from the centralized progression system."""
+    from enemy_progression import get_enemy_progression, build_enemy, compute_enemy_stats
     diff = TSUKU_DIFF_BY_ID.get(difficulty, TSUKUYOMI_DIFFICULTIES[0])
+    cfg = TSUKU_SCALING_CONFIG
+    idx = boss.get("index", 1)
     lvl = max(1, round(boss["base_level"] * diff["power_mult"]))
-    enemies = [{"template_id": boss["template_id"], "level": lvl}]
+
+    # Boss gets full progression with is_boss=True
+    boss_prog = get_enemy_progression(
+        mode="tsukuyomi", stage=idx, difficulty=difficulty,
+        is_boss=True, base_level=lvl,
+    )
+    boss_tmpl = CATALOG_BY_ID.get(boss["template_id"])
+    if boss_tmpl:
+        boss_enemy = build_enemy(boss_tmpl, boss_prog, is_boss=True)
+        boss_enemy["level"] = lvl
+        boss_enemy["progression"]["level"] = lvl
+        boss_enemy["stats_override"] = compute_enemy_stats(boss_tmpl, {**boss_prog, "level": lvl})
+
+        # Attach boss mechanic combat modifiers
+        from boss_configs import get_boss_combat_modifiers
+        mechanic_id = boss.get("boss_mechanic")
+        if mechanic_id:
+            mechanic_mods = get_boss_combat_modifiers(mechanic_id)
+            if mechanic_mods:
+                existing = boss_enemy.get("combat_modifiers", {})
+                boss_enemy["combat_modifiers"] = {**existing, **mechanic_mods}
+    else:
+        boss_enemy = {"template_id": boss["template_id"], "level": lvl}
+    enemies = [boss_enemy]
+
     add_lvl = max(1, round(lvl * 0.85))
+
+    # Adds appear based on stage index and difficulty — later stages get more adds
+    add_tids = []
     if difficulty == "hard":
-        enemies.append({"template_id": boss["adds"][0], "level": add_lvl})
+        add_tids = [boss["adds"][0]]
     elif difficulty == "nightmare":
-        enemies += [{"template_id": a, "level": add_lvl} for a in boss["adds"]]
+        add_tids = list(boss["adds"])
+    elif difficulty == "normal":
+        if idx >= cfg["adds_start_stage"]:
+            add_tids.append(boss["adds"][0])
+        if idx >= cfg["second_add_start_stage"]:
+            add_tids.append(boss["adds"][1])
+
+    for add_tid in add_tids:
+        add_tmpl = CATALOG_BY_ID.get(add_tid)
+        if add_tmpl:
+            add_prog = get_enemy_progression(
+                mode="tsukuyomi", stage=idx, difficulty=difficulty,
+                is_boss=False, base_level=add_lvl,
+            )
+            add_enemy = build_enemy(add_tmpl, add_prog)
+            add_enemy["level"] = add_lvl
+            add_enemy["progression"]["level"] = add_lvl
+            add_enemy["stats_override"] = compute_enemy_stats(add_tmpl, {**add_prog, "level": add_lvl})
+        else:
+            add_enemy = {"template_id": add_tid, "level": add_lvl}
+        enemies.append(add_enemy)
+
     return enemies
 
 
+def _enemy_power_with_gear(enemy: dict) -> int:
+    """Compute recommended power reflecting the enemy's FULL build —
+    evolved rarity, ascension, gear, crystals, skill rank, and reforges.
+    Falls back to legacy calculation for enemies without progression data."""
+    if "stats_override" in enemy and "progression" in enemy:
+        from enemy_progression import team_recommended_power
+        return team_recommended_power([enemy], CATALOG_BY_ID)
+    # Legacy fallback: base stats + gear_bonus percentages
+    s = compute_stats(enemy["template_id"], enemy["level"])
+    g = enemy.get("gear_bonus") or {}
+    hp = s["hp"] * (1 + g.get("hp_pct", 0) / 100)
+    atk = s["atk"] * (1 + g.get("atk_pct", 0) / 100)
+    df = s["def"] * (1 + g.get("def_pct", 0) / 100)
+    spd = s["spd"] * (1 + g.get("spd_pct", 0) / 100)
+    return round(hp * 0.4 + atk * 2.2 + df * 1.6 + spd * 1.2 + s["chakra"] * 1.0)
+
+
 def tsukuyomi_recommended_power(boss: dict, difficulty: str = "normal") -> int:
-    return sum(ninja_power(e["template_id"], e["level"]) for e in tsukuyomi_enemies(boss, difficulty))
+    """Recommended power reflecting the enemy's actual build — evolved
+    rarity, ascension, gear, crystals, skill rank, and reforges."""
+    enemies = tsukuyomi_enemies(boss, difficulty)
+    return sum(_enemy_power_with_gear(e) for e in enemies)
 
 
 def tsukuyomi_rewards(boss: dict, difficulty: str = "normal") -> dict:
@@ -1703,7 +3043,7 @@ def tsukuyomi_rewards(boss: dict, difficulty: str = "normal") -> dict:
     }
     if difficulty == "nightmare":
         items["lunar_essence"] = 1
-    rare_chance = round(min(0.60, boss["rare_chance"] + diff["rate_bonus"]), 4)
+    rare_chance = round(min(0.10, boss["rare_chance"] + diff["rate_bonus"]), 4)
     return {"ryo": ryo, "hero_exp": hero_exp, "items": items, "rare_chance": rare_chance}
 
 
@@ -1721,12 +3061,59 @@ def tsukuyomi_gear_drop(boss: dict, difficulty: str = "normal") -> dict:
     return g
 
 
-def tsukuyomi_boss_public(boss: dict) -> dict:
+def tsukuyomi_boss_status(boss: dict, progress: dict = None, highest_cleared: int = 0) -> str:
+    """Determine the sequential unlock status of a Tsukuyomi stage.
+
+    A stage is fully cleared only when ALL difficulties (normal, hard,
+    nightmare) have been beaten. The next stage unlocks exclusively when
+    the previous stage is fully cleared — having enough power alone does
+    NOT bypass the sequential gate.
+
+    Returns one of: 'cleared', 'available', 'locked'.
+    - cleared: all three difficulties beaten (progress[boss_id] == 'nightmare')
+    - available: stage 1, or previous stage fully cleared, or partially cleared
+    - locked: previous stage not yet fully cleared
+    """
+    idx = boss.get("index", 1)
+    progress = progress or {}
+    boss_id = boss["id"]
+
+    # Fully cleared = nightmare (the highest difficulty) is done
+    if progress.get(boss_id) == "nightmare":
+        return "cleared"
+
+    # Stage 1 is always playable
+    if idx == 1:
+        return "available"
+
+    # If this stage already has any progress it was previously unlocked
+    if boss_id in progress:
+        return "available"
+
+    # Otherwise unlock only when the previous stage is fully cleared
+    prev_id = f"tsuku_{idx - 1}"
+    if progress.get(prev_id) == "nightmare":
+        return "available"
+
+    return "locked"
+
+
+def tsukuyomi_boss_public(boss: dict, progress: dict = None, highest_cleared: int = 0) -> dict:
+    portrait = _TSUKUYOMI_PORTRAIT_OVERRIDES.get(boss["id"], boss["portrait"])
+    status = tsukuyomi_boss_status(boss, progress, highest_cleared)
+    lock_requirement = None
+    if status == "locked":
+        lock_requirement = f"Clear all difficulties of Nightmare {boss.get('index', 1) - 1} to unlock"
     return {
         **boss,
+        "portrait": portrait,
+        "portrait_overridden": boss["id"] in _TSUKUYOMI_PORTRAIT_OVERRIDES,
+        "status": status,
+        "lock_requirement": lock_requirement,
         "difficulties": [
             {**d, "recommended_power": tsukuyomi_recommended_power(boss, d["id"]),
-             "enemies": tsukuyomi_enemies(boss, d["id"])}
+             "enemies": tsukuyomi_enemies(boss, d["id"]),
+             "card_drop_chance": TSUKUYOMI_CARD_DROP_CHANCE.get(d["id"], 0.005)}
             for d in TSUKUYOMI_DIFFICULTIES
         ],
     }
@@ -1769,6 +3156,7 @@ SHOP_BY_ID = {s["id"]: s for s in SHOP_ITEMS}
 # ===========================================================================
 SKILL_RANK_MAX = 10
 PASSIVE_UNLOCK_RANK = 3
+RARITY_PASSIVE_UNLOCK_RANK = {"R": 5, "SR": 4, "SSR": 3, "UR": 2, "LR": 2, "GR": 2}
 SKILL_POWER_PER_RANK = 0.08  # +8% jutsu power per rank beyond the 1st
 
 
@@ -1784,16 +3172,54 @@ def skill_rank_cost(rarity: str, rank: int) -> dict:
     return {"shards": shards, "ryo": ryo}
 
 
+def passive_unlock_rank(rarity: str) -> int:
+    return RARITY_PASSIVE_UNLOCK_RANK.get(rarity, PASSIVE_UNLOCK_RANK)
+
 def skill_public(rarity: str, rank: int) -> dict:
     rank = max(1, rank or 1)
+    unlock_rank = passive_unlock_rank(rarity)
     return {
         "rank": rank,
         "rank_max": SKILL_RANK_MAX,
         "power_mult": skill_power_mult(rank),
-        "passive_unlock_rank": PASSIVE_UNLOCK_RANK,
-        "passive_unlocked": rank >= PASSIVE_UNLOCK_RANK,
+        "passive_unlock_rank": unlock_rank,
+        "passive_unlocked": rank >= unlock_rank,
         "next_cost": skill_rank_cost(rarity, rank) if rank < SKILL_RANK_MAX else None,
     }
+
+
+# ===========================================================================
+# REFORGE — spend duplicate hero shards to refine a hero's active jutsus,
+# unlocking combat modifiers (burn, stun, extra damage, etc.). A reforge
+# adds an entry to a jutsu's `effects` array (consumed by the combat engine's
+# applyJutsuEffects) or a flat power bonus — so reforged skills fight
+# measurably differently without any new battle code paths.
+# ===========================================================================
+REFORGE_MAX_PER_JUTSU = 2
+
+REFORGE_MODIFIERS = {
+    "burn":         {"id": "burn",    "name": "Ember Reforge",     "desc": "Chance to inflict Burn (fire DoT).",     "effect": {"type": "burn", "chance": 8, "duration": 3, "value": 40}},
+    "poison":       {"id": "poison",  "name": "Venom Reforge",     "desc": "Chance to inflict Poison (DoT).",      "effect": {"type": "poison", "chance": 8, "duration": 3, "value": 35}},
+    "bleed":        {"id": "bleed",   "name": "Razor Reforge",     "desc": "Chance to inflict Bleed (DoT).",        "effect": {"type": "bleed", "chance": 8, "duration": 3, "value": 38}},
+    "stun":         {"id": "stun",    "name": "Static Reforge",    "desc": "Chance to Stun (skip target's turn).",  "effect": {"type": "stun", "chance": 5, "duration": 1}},
+    "freeze":       {"id": "freeze",  "name": "Frost Reforge",     "desc": "Chance to Freeze (skip target's turn).","effect": {"type": "freeze", "chance": 5, "duration": 1}},
+    "atk_down":     {"id": "atk_down", "name": "Demoralize Reforge", "desc": "Chance to lower target ATK.",        "effect": {"type": "atk_down", "chance": 10, "duration": 2, "value": 20}},
+    "def_down":     {"id": "def_down", "name": "Piercing Reforge",  "desc": "Chance to lower target DEF.",        "effect": {"type": "def_down", "chance": 10, "duration": 2, "value": 20}},
+    "extra_damage": {"id": "extra_damage", "name": "Power Reforge", "desc": "+12% jutsu damage.",                  "bonus_power_pct": 12},
+}
+
+
+def reforge_cost(rarity: str, total_reforges: int) -> dict:
+    """Shard + Ryo cost to apply the NEXT reforge to a hero (scales with how
+    many reforges the hero already has, so each one is a bigger investment)."""
+    ri = RARITY_ORDER.get(rarity, 1)
+    shards = round((45 + ri * 15) * (1 + 0.5 * total_reforges))
+    ryo = 900 + total_reforges * 700 + ri * 200
+    return {"shards": shards, "ryo": ryo}
+
+
+def reforge_total(inst_reforge: dict) -> int:
+    return sum(len(v) for v in (inst_reforge or {}).values())
 
 
 # ===========================================================================
@@ -1988,3 +3414,137 @@ def set_stat_override(hid: str, stats: dict):
 
 def stat_overrides_snapshot():
     return dict(_STAT_OVERRIDES)
+# BEGINNER SUMMON — a one-time ×10 newbie banner. The player can re-roll the
+# ×10 up to BEGINNER_MAX_REROLLS times, pinning up to BEGINNER_MAX_LOCKS cards
+# so they survive re-rolls; claiming grants the shown 10 and ends it forever.
+# Draws from EVERY catalog hero (standard weights, no pity / no featured).
+# ===========================================================================
+BEGINNER_MAX_REROLLS = 10
+BEGINNER_MAX_LOCKS = 3
+BEGINNER_PULL_COUNT = 10
+
+
+def beginner_pool():
+    """Weighted (template_id, weight) list over ALL catalog heroes.
+    Nightmare bosses are excluded — they are not summonable cards."""
+    out = []
+    for tid, t in CATALOG_BY_ID.items():
+        if t.get("is_nightmare_boss"):
+            continue
+        out.append((tid, SUMMON_WEIGHTS.get(t["rarity"], 1)))
+    return out
+
+
+def fresh_beginner_state() -> dict:
+    return {"finished": False, "rolls_used": 0, "current": [], "locked": []}
+
+
+# ===========================================================================
+# FREE DAILY SUMMONS — 1 free Gem-banner pull + 3 free Ryo-banner pulls per
+# UTC day, reset on the same cycle as daily missions.
+# ===========================================================================
+FREE_GEM_SUMMONS_PER_DAY = 1
+FREE_COIN_SUMMONS_PER_DAY = 3
+
+
+def fresh_free_summon_state() -> dict:
+    return {"cycle": daily_cycle_utc(), "gem_used": 0, "coin_used": 0}
+
+
+# ===========================================================================
+# ACHIEVEMENTS — long-term goals granting currency + stat-boost items.
+# `event` achievements accumulate progress from gameplay events; `metric`
+# achievements derive progress live from the user's state (heroes/level/etc).
+# The "beginner" category doubles as the new-player mission track.
+# ===========================================================================
+ACHIEVEMENTS = [
+    # --- Beginner (onboarding missions) ---
+    {"id": "a_first_summon", "category": "beginner", "name": "First Summon", "desc": "Perform your first summon.",
+     "event": "summon", "target": 1, "reward": {"ryo": 0, "gems": 20, "items": {"summon_ticket": 1}}},
+    {"id": "a_first_clear", "category": "beginner", "name": "First Victory", "desc": "Clear your first Campaign stage.",
+     "event": "campaign_win", "target": 1, "reward": {"ryo": 300, "gems": 10, "items": {}}},
+    {"id": "a_team3", "category": "beginner", "name": "Form a Squad", "desc": "Set a battle team of 3 heroes.",
+     "metric": "team", "target": 3, "reward": {"ryo": 0, "gems": 15, "items": {}}},
+    {"id": "a_heroes5", "category": "beginner", "name": "Assemble Heroes", "desc": "Own 5 heroes.",
+     "metric": "heroes", "target": 5, "reward": {"ryo": 500, "gems": 0, "items": {"exp_tome_greater": 1}}},
+    {"id": "a_level5", "category": "beginner", "name": "Reach Level 5", "desc": "Reach player level 5.",
+     "metric": "level", "target": 5, "reward": {"ryo": 0, "gems": 20, "items": {}}},
+    {"id": "a_equip", "category": "beginner", "name": "Equip Gear", "desc": "Equip a piece of gear on a hero.",
+     "event": "equip_gear", "target": 1, "reward": {"ryo": 200, "gems": 0, "items": {}}},
+    {"id": "a_spire5", "category": "beginner", "name": "Spire Climber", "desc": "Reach Spire floor 5.",
+     "metric": "spire", "target": 5, "reward": {"ryo": 0, "gems": 30, "items": {}}},
+    {"id": "a_beginner_claim", "category": "beginner", "name": "Beginner Summon", "desc": "Claim your beginner summon rewards.",
+     "event": "beginner_claim", "target": 1, "reward": {"ryo": 0, "gems": 50, "items": {"summon_ticket": 2}}},
+    # --- Combat ---
+    {"id": "a_wins10", "category": "combat", "name": "Veteran", "desc": "Win 10 battles.",
+     "event": "any_win", "target": 10, "reward": {"ryo": 0, "gems": 20, "items": {}}},
+    {"id": "a_wins50", "category": "combat", "name": "Champion", "desc": "Win 50 battles.",
+     "event": "any_win", "target": 50, "reward": {"ryo": 0, "gems": 50, "items": {"ascension_crystal": 3}}},
+    {"id": "a_wins100", "category": "combat", "name": "Legend", "desc": "Win 100 battles.",
+     "event": "any_win", "target": 100, "reward": {"ryo": 0, "gems": 100, "items": {"exp_tome_ancient": 1}}},
+    {"id": "a_arena5", "category": "combat", "name": "Arena Duelist", "desc": "Win 5 Arena battles.",
+     "event": "arena_win", "target": 5, "reward": {"ryo": 0, "gems": 25, "items": {}}},
+    # --- Collection ---
+    {"id": "a_summon10", "category": "collection", "name": "Summoner", "desc": "Perform 10 summons.",
+     "event": "summon", "target": 10, "reward": {"ryo": 0, "gems": 15, "items": {}}},
+    {"id": "a_summon50", "category": "collection", "name": "Master Summoner", "desc": "Perform 50 summons.",
+     "event": "summon", "target": 50, "reward": {"ryo": 0, "gems": 40, "items": {"summon_ticket": 3}}},
+    {"id": "a_heroes10", "category": "collection", "name": "Collector", "desc": "Own 10 heroes.",
+     "metric": "heroes", "target": 10, "reward": {"ryo": 0, "gems": 30, "items": {}}},
+    {"id": "a_heroes20", "category": "collection", "name": "Master Collector", "desc": "Own 20 heroes.",
+     "metric": "heroes", "target": 20, "reward": {"ryo": 0, "gems": 60, "items": {"exp_tome_ancient": 1}}},
+    # --- Progression ---
+    {"id": "a_level20", "category": "progression", "name": "Rising Shinobi", "desc": "Reach player level 20.",
+     "metric": "level", "target": 20, "reward": {"ryo": 0, "gems": 50, "items": {}}},
+    {"id": "a_level50", "category": "progression", "name": "Elite Shinobi", "desc": "Reach player level 50.",
+     "metric": "level", "target": 50, "reward": {"ryo": 0, "gems": 120, "items": {}}},
+    {"id": "a_spire20", "category": "progression", "name": "Tower Conqueror", "desc": "Reach Spire floor 20.",
+     "metric": "spire", "target": 20, "reward": {"ryo": 0, "gems": 80, "items": {}}},
+    {"id": "a_evolve1", "category": "progression", "name": "Evolution", "desc": "Evolve a hero for the first time.",
+     "event": "evolve", "target": 1, "reward": {"ryo": 0, "gems": 20, "items": {}}},
+    {"id": "a_ascend1", "category": "progression", "name": "Ascension", "desc": "Ascend a hero for the first time.",
+     "event": "ascend", "target": 1, "reward": {"ryo": 0, "gems": 25, "items": {}}},
+]
+ACHIEVEMENTS_BY_ID = {a["id"]: a for a in ACHIEVEMENTS}
+
+
+def achievement_metric(user: dict, key: str) -> int:
+    if key == "team":
+        return len(user.get("team", []))
+    if key == "heroes":
+        return len(user.get("ninjas", []))
+    if key == "level":
+        return user.get("level", 1)
+    if key == "spire":
+        return user.get("spire_floor", 0)
+    return 0
+
+
+def fresh_achievements_state() -> dict:
+    return {a["id"]: {"progress": 0, "claimed": False} for a in ACHIEVEMENTS}
+
+
+# ===========================================================================
+# FORGE PRODUCTION SYSTEM — forge levels 1-200, tiered recipes, chapter-gated
+# material drops. See forge_production.py for full logic.
+# ===========================================================================
+import forge_production as fp
+
+# Register forge materials in ITEMS so the UI has proper metadata.
+ITEMS.update({
+    m[0]: {"id": m[0], "name": m[1], "type": "forge_material", "value": 0,
+           "icon": m[2], "color": m[3], "desc": m[4]}
+    for m in fp.FORGE_MATERIALS
+})
+
+# Register all forge-produced consumables (5 categories × 200 tiers = 1000).
+ITEMS.update(fp.forge_item_entries())
+
+# Re-export key functions so server.py can call them via gd.
+FORGE_PRODUCTION_CATEGORIES = fp.PRODUCTION_CATEGORIES
+FORGE_MAX_LEVEL = fp.FORGE_MAX_LEVEL
+forge_production_recipe = fp.production_recipe
+forge_production_recipes = fp.all_production_recipes
+forge_level_from_xp = fp.forge_level_from_xp
+forge_xp_for_level = fp.forge_xp_for_level
+roll_forge_drops = fp.roll_forge_drops

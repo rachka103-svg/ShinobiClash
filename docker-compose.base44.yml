@@ -26,6 +26,8 @@ services:
       - ADMIN_EMAIL=admin@shinobi.com
       - ADMIN_PASSWORD=admin123
       - PYTHONUNBUFFERED=1
+      # Bind-mounted source: force polling so --reload sees edits.
+      - WATCHFILES_FORCE_POLLING=true
     env_file:
       - ./.env.base44-defaults   # placeholders (e.g. EMERGENT_LLM_KEY) — overridden below
       - /run/base44/app.env       # platform-delivered user secrets — LAST, always wins
@@ -52,6 +54,9 @@ services:
       # by src/setupProxy.js so cookie auth stays same-origin.
       - REACT_APP_BACKEND_URL=
       - BASE44_PUBLIC_HOST_SUFFIX=${BASE44_PUBLIC_HOST_SUFFIX}
+      # Bind-mounted source: force polling so webpack picks up edits.
+      - CHOKIDAR_USEPOLLING=true
+      - WATCHPACK_POLLING=true
     volumes:
       - ./:/app
       - frontend_node_modules:/app/frontend/node_modules

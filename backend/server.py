@@ -31,6 +31,11 @@ except Exception:  # private package not available in this dev environment
     UserMessage = None
 
 import game_data as gd
+import expansion_systems as ex
+import progression as prog
+import evolution_materials as evo_mat
+import admin_config as ac
+import player_progression as pp
 
 # Cryptographically-secure RNG for all gameplay-affecting randomness (gacha
 # pulls, gear/loot drops, pity/5050 rolls). random.random()/random.choice()
@@ -115,6 +120,48 @@ def _decode_access_token(token: str) -> dict:
     return payload
 
 
+def migrate_progression(user: dict) -> bool:
+    """Versioned one-time migrations (user['prog_v']):
+      v2 — hero star/rarity migration (existing).
+      v3 — player-level XP-curve migration: ensures stored level/exp is
+           consistent with the current centralized XP curve. Processes any
+           pending level-ups FORWARD only (never lowers a level). Does NOT
+           retroactively grant level-up rewards for already-earned levels.
+    """
+    pv = user.get("prog_v", 0)
+    if pv >= 3:
+        return False
+    changed = False
+    if pv < 2:
+        for inst in user.get("ninjas", []):
+            tmpl = gd.CATALOG_BY_ID.get(inst.get("template_id"))
+            if not tmpl:
+                continue
+            native = tmpl["rarity"]
+            evolved = inst.get("evolved_rarity") or native
+            stars = inst.get("stars", 1)
+            resolved = prog.resolve_effective_rarity(evolved, native, stars)
+            if resolved != evolved:
+                inst["evolved_rarity"] = resolved
+                changed = True
+            if stars > prog.STAR_ABSOLUTE_MAX:
+                inst["stars"] = prog.STAR_ABSOLUTE_MAX
+                changed = True
+    # v3: reconcile player level with the new XP curve (no retroactive rewards)
+    if pv < 3:
+        level = user.get("level", 1)
+        exp = user.get("exp", 0)
+        while exp >= gd.exp_to_next(level):
+            exp -= gd.exp_to_next(level)
+            level += 1
+        if level != user.get("level", 1) or exp != user.get("exp", 0):
+            user["level"] = level
+            user["exp"] = exp
+            changed = True
+    user["prog_v"] = 3
+    return changed
+
+
 async def _sync_lazy_daily_state(user: dict) -> None:
     """Applies any pending energy/daily/arena/login resets (lazy migration
     evaluated on every authenticated request) and persists them if changed."""
@@ -122,13 +169,23 @@ async def _sync_lazy_daily_state(user: dict) -> None:
     changed_d = ensure_daily_state(user)
     changed_a = ensure_arena_state(user)
     changed_l = ensure_login_state(user)
-    if changed_e or changed_d or changed_a or changed_l:
+    changed_fs = ensure_free_summon_state(user)
+    changed_bg = ensure_beginner_state(user)
+    changed_ac = ensure_achievements_state(user)
+    changed_prog = migrate_progression(user)
+    if changed_e or changed_d or changed_a or changed_l or changed_fs or changed_bg or changed_ac:
         await db.users.update_one({"_id": user["_id"]}, {"$set": {
             "energy": user["energy"], "daily": user["daily"],
             "arena_rating": user["arena_rating"], "arena_wins": user["arena_wins"],
             "arena_losses": user["arena_losses"], "arena_daily": user["arena_daily"],
             "login": user["login"],
+            "free_summons": user.get("free_summons"), "beginner": user.get("beginner"),
+            "achievements": user.get("achievements"),
         }})
+    if changed_prog:
+        await db.users.update_one({"_id": user["_id"]}, {"$set": {
+            "ninjas": user.get("ninjas", []), "prog_v": 3,
+            "level": user.get("level", 1), "exp": user.get("exp", 0)}})
 
 
 async def get_current_user(request: Request) -> dict:
@@ -164,6 +221,7 @@ class BattleCompleteIn(BaseModel):
     result: str  # "win" | "lose"
     participants: List[str] = []  # instance_ids that fought
     survivors: List[str] = []     # instance_ids still alive at the end
+    difficulty: str = "normal"    # "normal" | "hard" | "difficult" | "extreme"
 
 
 class SummonIn(BaseModel):
@@ -177,6 +235,8 @@ class NewbieSummonIn(BaseModel):
 
 class EvolveIn(BaseModel):
     instance_id: str
+    method: str = "shards"  # "shards" | "fodder"
+    fodder_ids: List[str] = []
 
 
 class GearEquipIn(BaseModel):
@@ -212,6 +272,11 @@ class UseExpIn(BaseModel):
     qty: int = 1
 
 
+class ForgeProduceIn(BaseModel):
+    category: str   # e.g. "hp_potion"
+    tier: int        # 1-200
+
+
 class AscendIn(BaseModel):
     instance_id: str
 
@@ -220,16 +285,28 @@ class StarUpIn(BaseModel):
     instance_id: str
 
 
+class ReforgeIn(BaseModel):
+    instance_id: str
+    jutsu_id: str
+    modifier_id: str
+
+
+class RevertIn(BaseModel):
+    instance_id: str
+
+
 class SpireCompleteIn(BaseModel):
     floor: int
     result: str
     participants: List[str] = []
     survivors: List[str] = []
+    spire_path: str = "normal"  # "normal" | "fire" | "water" | "earth" | "light" | "dark"
 
 
 class BattleStartIn(BaseModel):
     mode: str  # "campaign" | "spire" | "trial"
     id: str
+    spire_path: str = "normal"  # "normal" | "fire" | "water" | "earth" | "light" | "dark"
 
 
 class ArenaBattleStartIn(BaseModel):
@@ -281,11 +358,25 @@ class HeroSaveIn(BaseModel):
     lore: str = Field(default="", max_length=400)
     base_stats: dict
     portrait: Optional[str] = None
+    jutsus: Optional[list] = None
 
 
 class PortraitUploadIn(BaseModel):
     template_id: str
     image: str  # base64 (optionally a data URL)
+
+
+class TranscendIn(BaseModel):
+    instance_id: str
+
+
+class CrystalEquipIn(BaseModel):
+    crystal_id: str
+    gear_id: str
+
+
+class CrystalUnequipIn(BaseModel):
+    crystal_id: str
 
 
 class ArtDescribeIn(BaseModel):
@@ -352,6 +443,103 @@ def bump_mission(user: dict, event: str, amount: int = 1):
         prog = daily["missions"].setdefault(m["id"], {"progress": 0, "claimed": False})
         if not prog["claimed"]:
             prog["progress"] = min(m["target"], prog.get("progress", 0) + amount)
+    bump_achievement(user, event, amount)
+
+
+def bump_achievement(user: dict, event: str, amount: int = 1):
+    """Increment progress for any event-based achievement tracking this event
+    (capped at target). Metric-based achievements are derived live in
+    achievements_public, so they need no bumping here."""
+    ensure_achievements_state(user)
+    ach = user["achievements"]
+    for a in gd.ACHIEVEMENTS:
+        if a.get("event") != event:
+            continue
+        prog = ach.setdefault(a["id"], {"progress": 0, "claimed": False})
+        if not prog["claimed"]:
+            prog["progress"] = min(a["target"], prog.get("progress", 0) + amount)
+
+
+def achievements_public(user: dict) -> list:
+    ensure_achievements_state(user)
+    ach = user["achievements"]
+    out = []
+    for a in gd.ACHIEVEMENTS:
+        st = ach.get(a["id"], {"progress": 0, "claimed": False})
+        if "metric" in a:
+            progress = min(a["target"], gd.achievement_metric(user, a["metric"]))
+        else:
+            progress = min(a["target"], st.get("progress", 0))
+        out.append({
+            "id": a["id"], "category": a["category"], "name": a["name"], "desc": a["desc"],
+            "target": a["target"], "reward": a["reward"],
+            "progress": progress, "complete": progress >= a["target"], "claimed": st.get("claimed", False),
+        })
+    return out
+
+
+def beginner_public(user: dict) -> dict:
+    b = user.get("beginner") or gd.fresh_beginner_state()
+    locked = b.get("locked", [])
+    current = b.get("current", [])
+    # hydrate current template_ids into display dicts
+    results = []
+    for i, tid in enumerate(current):
+        t = gd.CATALOG_BY_ID.get(tid)
+        if not t:
+            continue
+        results.append({"index": i, "template_id": tid, "name": t["name"], "rarity": t["rarity"],
+                        "element": t["element"], "role": t["role"], "portrait": t["portrait"],
+                        "locked": i in locked})
+    return {
+        "finished": b.get("finished", False),
+        "rolls_used": b.get("rolls_used", 0),
+        "rolls_max": gd.BEGINNER_MAX_REROLLS,
+        "locks_used": len(locked),
+        "locks_max": gd.BEGINNER_MAX_LOCKS,
+        "results": results,
+    }
+
+
+def free_summons_public(user: dict) -> dict:
+    fs = user.get("free_summons") or gd.fresh_free_summon_state()
+    return {
+        "gem_used": fs.get("gem_used", 0), "gem_max": gd.FREE_GEM_SUMMONS_PER_DAY,
+        "coin_used": fs.get("coin_used", 0), "coin_max": gd.FREE_COIN_SUMMONS_PER_DAY,
+        "cycle": fs.get("cycle"),
+    }
+
+
+def _stepup_used(user: dict) -> int:
+    """Resolves the step-up summons used counter, migrating from the legacy
+    stepup_claimed milestone list if the new field doesn't exist yet."""
+    used = user.get("step_up_summons_used")
+    if used is not None:
+        return used
+    # Legacy migration: old system tracked claimed milestones as a list.
+    # The level-1 milestone was a freebie that doesn't exist in the new
+    # floor(level/10) system, so exclude it from the count.
+    claimed = user.get("stepup_claimed") or []
+    return len([m for m in claimed if m != 1])
+
+
+def stepup_public(user: dict) -> dict:
+    """Step-up summon status: earned vs used vs available, calculated
+    deterministically from the player's current level."""
+    level = user.get("level", 1)
+    used = _stepup_used(user)
+    total_earned = ex.stepup_total_earned(level)
+    available = max(0, total_earned - used)
+    return {
+        "total_earned": total_earned,
+        "used": used,
+        "available": available,
+        "level": level,
+        "next_milestone": ex.stepup_next_milestone(level),
+        "progress_to_next": level % ex.STEPUP_EVERY,
+        "pull_count": ex.STEPUP_PULL_COUNT,
+        "rates": ex.stepup_rates(),
+    }
 
 
 def missions_public(daily: dict) -> list:
@@ -371,6 +559,38 @@ def ensure_login_state(user: dict) -> bool:
         user["login"] = gd.fresh_login_state()
         return True
     return False
+
+
+def ensure_free_summon_state(user: dict) -> bool:
+    """Seeds + UTC-daily-resets the free daily summon counters (1 Gem, 3 Ryo)."""
+    fs = user.get("free_summons")
+    today = gd.daily_cycle_utc()
+    if not fs or fs.get("cycle") != today:
+        user["free_summons"] = gd.fresh_free_summon_state()
+        return True
+    return False
+
+
+def ensure_beginner_state(user: dict) -> bool:
+    """Seeds the one-time beginner summon session for users who lack it."""
+    if "beginner" not in user:
+        user["beginner"] = gd.fresh_beginner_state()
+        return True
+    return False
+
+
+def ensure_achievements_state(user: dict) -> bool:
+    """Seeds + backfills the achievements progress tracker."""
+    ach = user.get("achievements")
+    if not ach:
+        user["achievements"] = gd.fresh_achievements_state()
+        return True
+    added = False
+    for a in gd.ACHIEVEMENTS:
+        if a["id"] not in ach:
+            ach[a["id"]] = {"progress": 0, "claimed": False}
+            added = True
+    return added
 
 
 def ensure_arena_state(user: dict) -> bool:
@@ -492,7 +712,7 @@ def gear_public(g: dict) -> dict:
     }
 
 
-def _hydrate_ninja_instance(inst: dict, gear_by_hero: dict, user: dict) -> None:
+def _hydrate_ninja_instance(inst: dict, gear_by_hero: dict, crystal_by_gear: dict, user: dict) -> None:
     """Computes all derived fields (stats/power/gear/skill/etc.) for a single
     owned hero instance, mutating it in place. Returns early (no-op) if the
     hero's static template can't be found (e.g. a deleted custom hero)."""
@@ -503,23 +723,38 @@ def _hydrate_ninja_instance(inst: dict, gear_by_hero: dict, user: dict) -> None:
     tmpl = gd.CATALOG_BY_ID.get(inst["template_id"])
     if not tmpl:
         return
-    rarity = tmpl["rarity"]
+    rarity = ex.effective_rarity(inst, tmpl)
+    native_rarity = tmpl["rarity"]
     star_mult = _star_bonus_mult(inst["stars"])
-    base_stats = gd.compute_stats(inst["template_id"], inst["level"], asc)
+    base_stats = ex.compute_stats_for_rarity(inst["template_id"], inst["level"], asc, rarity)
     star_stats = {k: (round(v * star_mult) if k in ("hp", "atk", "def") else v) for k, v in base_stats.items()}
     equipped = gear_by_hero.get(inst["instance_id"], [])
-    final_stats = gd.apply_gear_to_stats(star_stats, equipped) if equipped else star_stats
+    geared = gd.apply_gear_to_stats(star_stats, equipped) if equipped else star_stats
+    socketed = [crystal_by_gear[g["gear_id"]] for g in equipped if g["gear_id"] in crystal_by_gear]
+    final_stats = ex.apply_crystals_to_stats(geared, socketed) if socketed else geared
+    # Boss Crysta combat modifiers — aggregated from socketed Boss Crystas
+    crystal_mods = ex.extract_crystal_combat_modifiers(socketed) if socketed else {}
+    inst["crystal_combat_modifiers"] = crystal_mods if crystal_mods else None
+    inst["rarity"] = rarity
+    inst["native_rarity"] = native_rarity
+    inst["evolved_rarity"] = inst.get("evolved_rarity") or native_rarity
     inst["stats"] = final_stats
     inst["power"] = _power_from_stats(final_stats)
     inst["equipped_gear"] = {g["slot"]: g["gear_id"] for g in equipped}
+    inst["socketed_crystals"] = {g["slot"]: crystal_by_gear[g["gear_id"]]["crystal_id"] for g in equipped if g["gear_id"] in crystal_by_gear}
     inst["gear_score"] = sum(gd.gear_score(g) for g in equipped)
     inst["exp_to_next"] = gd.hero_exp_to_next(inst["level"])
     inst["level_cap"] = gd.level_cap(rarity, asc)
     inst["ascension_max"] = gd.ASCENSION_MAX[rarity]
     inst["max_level"] = gd.max_level(rarity)
-    inst["stars_max"] = gd.STAR_LEVEL_MAX
-    inst["evolution_cost"] = gd.evolution_cost(rarity, inst["stars"]) if inst["stars"] < gd.STAR_LEVEL_MAX else None
+    # Per-rarity star cap (R=3 ... GR=8). Evolution is possible while below cap.
+    stars = inst.get("stars", 1)
+    stars_max = gd.max_stars_for_rarity(rarity)
+    inst["stars_max"] = stars_max
+    inst["at_star_cap"] = stars >= stars_max
+    inst["evolution_cost"] = gd.evolution_cost(rarity, stars, tmpl.get("element")) if stars < stars_max else None
     inst["star_up_cost"] = inst["evolution_cost"]["shards"] if inst["evolution_cost"] else None
+    inst["evolution_fodder_cost"] = evo_mat.get_fodder_requirement(stars) if stars < stars_max else None
     inst["faction"] = tmpl.get("faction")
     inst["role"] = tmpl.get("role")
     skill_rank = inst.get("skill_rank", 1)
@@ -530,6 +765,28 @@ def _hydrate_ninja_instance(inst: dict, gear_by_hero: dict, user: dict) -> None:
     inst["passive"] = tmpl.get("passive") if sk["passive_unlocked"] else None
     inst["passive_locked"] = not sk["passive_unlocked"]
     inst["shards"] = user.get("hero_shards", {}).get(inst["template_id"], 0)
+    # Ascension (rarity tier raise) — unlocked once the hero reaches its
+    # current rarity's star cap. Costs shards + gold (+ elemental essence).
+    asc_target = ex.transcendence_target(rarity)
+    asc_cost = ex.transcendence_cost(rarity, tmpl.get("element"))
+    inst["ascension_target"] = asc_target
+    inst["ascension_cost"] = asc_cost
+    inst["ascension_benefits"] = prog.get_ascension_benefits(asc_target) if asc_target else []
+    inst["can_ascend_rarity"] = bool(asc_target and stars >= stars_max)
+    # Kept for backward compatibility with older clients.
+    inst["transcendence_target"] = asc_target
+    inst["transcendence_cost"] = asc_cost
+    # Ascension skill scaling — how many tiers above native, for battle.
+    native_order = gd.RARITY_ORDER.get(native_rarity, 1)
+    eff_order = gd.RARITY_ORDER.get(rarity, native_order)
+    inst["ascension_tiers"] = max(0, eff_order - native_order)
+    _askill = prog.ascension_skill_multipliers(native_order, eff_order)
+    inst["ascension_skill_power_mult"] = round(_askill["power_mult"], 4)
+    inst["ascension_skill_effect_mult"] = round(_askill["effect_mult"], 4)
+    # Reforge — per-jutsu unlocked combat modifiers (burn/stun/extra dmg/etc.)
+    inst_reforge = inst.get("reforge", {}) or {}
+    inst["reforge"] = inst_reforge
+    inst["reforge_next_cost"] = gd.reforge_cost(rarity, gd.reforge_total(inst_reforge))
 
 
 def public_user(user: dict) -> dict:
@@ -540,8 +797,14 @@ def public_user(user: dict) -> dict:
     for g in gear_all:
         if g.get("equipped_by"):
             gear_by_hero.setdefault(g["equipped_by"], []).append(g)
+    crystal_all = user.get("crystals", [])
+    crystal_by_gear = {}
+    for c in crystal_all:
+        gid = c.get("socketed_in")
+        if gid:
+            crystal_by_gear[gid] = c
     for inst in ninjas:
-        _hydrate_ninja_instance(inst, gear_by_hero, user)
+        _hydrate_ninja_instance(inst, gear_by_hero, crystal_by_gear, user)
     team_ids = set(user.get("team", []))
     team_power = sum(i.get("power", 0) for i in ninjas if i["instance_id"] in team_ids)
     return {
@@ -558,12 +821,19 @@ def public_user(user: dict) -> dict:
         "inventory": user.get("inventory", {}),
         "hero_shards": user.get("hero_shards", {}),
         "gear": [gear_public(g) for g in gear_all],
+        "crystals": [ex.crystal_public(c) for c in crystal_all],
+        "crystal_config": {
+            "tiers": ex.CRYSTAL_TIERS,
+            "drop_fraction": ex.CRYSTAL_DROP_FRACTION,
+        },
+        "stepup": stepup_public(user),
         "pity": user.get("pity") or gd.fresh_pity_state(),
         "team": user.get("team", []),
         "cleared_stages": user.get("cleared_stages", []),
         "cleared_chapters": user.get("cleared_chapters", []),
         "cleared_trials": user.get("cleared_trials", []),
         "spire_floor": user.get("spire_floor", 0),
+        "spire_floors": user.get("spire_floors", {}),
         "wins": user.get("wins", 0),
         "losses": user.get("losses", 0),
         "team_power": team_power,
@@ -573,38 +843,70 @@ def public_user(user: dict) -> dict:
         "missions": missions_public(user.get("daily") or gd.fresh_daily_state()),
         "arena": arena_public(user),
         "login": login_public(user),
-        "newbie_summon": _newbie_summon_public(user),
+        "beginner": beginner_public(user),
+        "free_summons": free_summons_public(user),
+        "achievements": achievements_public(user),
+        "forge_level": user.get("forge_level", 1),
+        "forge_xp": user.get("forge_xp", 0),
     }
 
 
-def _newbie_summon_public(user: dict) -> dict:
-    """Beginner summon status for the HUD: whether it's still available and
-    how many rerolls remain. The pending session (held server-side) is not
-    exposed here — the overlay fetches it on demand via the peek action."""
-    st = user.get("newbie_summon") or {}
-    max_rolls = 1 + gd.NEWBIE_SUMMON_MAX_REROLLS
-    attempts = st.get("attempts", 0)
-    return {
-        "used": bool(st.get("used")),
-        "attempts": attempts,
-        "max_rolls": max_rolls,
-        "retries_left": max(0, max_rolls - attempts) if not st.get("used") else 0,
-    }
-
-
-async def grant_player_exp(user: dict, amount: int):
-    level = user.get("level", 1)
+async def grant_player_exp(user: dict, amount: int) -> Optional[dict]:
+    """Adds player XP, processing any level-ups. Each level gained awards
+    rewards (ryo/gems/items) from the centralized player_progression table.
+    Returns None if no level-up occurred, or a level-up summary dict:
+        {old_level, new_level, levels_gained, is_milestone, rewards: [...],
+         total_rewards: {ryo, gems, items}}
+    Multiple level-ups are processed in one pass — all rewards are granted,
+    nothing is lost."""
+    old_level = user.get("level", 1)
+    level = old_level
     exp = user.get("exp", 0) + amount
+    levels_gained = []
     while exp >= gd.exp_to_next(level):
         exp -= gd.exp_to_next(level)
         level += 1
+        rewards = pp.get_level_rewards(level)
+        # Apply rewards immediately
+        user["ryo"] = user.get("ryo", 0) + rewards["ryo"]
+        user["gems"] = user.get("gems", 0) + rewards["gems"]
+        inv = user.get("inventory", {})
+        for iid, qty in rewards["items"].items():
+            inv[iid] = inv.get(iid, 0) + qty
+        user["inventory"] = inv
+        levels_gained.append(rewards)
     user["level"] = level
     user["exp"] = exp
+    if not levels_gained:
+        return None
+    # Aggregate total rewards across all gained levels
+    total = {"ryo": 0, "gems": 0, "items": {}}
+    any_milestone = False
+    for r in levels_gained:
+        total["ryo"] += r["ryo"]
+        total["gems"] += r["gems"]
+        for iid, qty in r["items"].items():
+            total["items"][iid] = total["items"].get(iid, 0) + qty
+        if r["is_milestone"]:
+            any_milestone = True
+    return {
+        "old_level": old_level,
+        "new_level": level,
+        "levels_gained": len(levels_gained),
+        "is_milestone": any_milestone,
+        "rewards": levels_gained,
+        "total_rewards": total,
+    }
 
 
 def grant_hero_exp(inst: dict, amount: int) -> int:
-    """Add EXP to a hero, auto-leveling up to its cap. Returns levels gained."""
-    rarity = gd.CATALOG_BY_ID[inst["template_id"]]["rarity"]
+    """Add EXP to a hero, auto-leveling up to its cap. Returns levels gained.
+    Uses the hero's EFFECTIVE (ascended) rarity so an ascended hero can level
+    toward the higher cap its new tier unlocks."""
+    tmpl = gd.CATALOG_BY_ID.get(inst["template_id"])
+    if not tmpl:
+        return 0
+    rarity = ex.effective_rarity(inst, tmpl)
     cap = gd.level_cap(rarity, inst.get("ascension", 0))
     inst["exp"] = inst.get("exp", 0) + amount
     gained = 0
@@ -672,6 +974,8 @@ async def register(body: RegisterIn, response: Response):
         "login": gd.fresh_login_state(),
         "arena_rating": gd.ARENA_RATING_DEFAULT,
         "arena_wins": 0,
+        "forge_level": 1,
+        "forge_xp": 0,
         "arena_losses": 0,
         "arena_daily": gd.fresh_arena_daily_state(),
     }
@@ -731,10 +1035,11 @@ async def me(user: dict = Depends(get_current_user)):
 @api_router.get("/game/catalog")
 async def catalog():
     return {"ninjas": gd.NINJA_CATALOG, "element_advantage": gd.ELEMENT_ADVANTAGE,
-            "items": gd.ITEMS, "summon_cost": gd.SUMMON_COST,
+            "items": gd.ITEMS, "summon_cost": gd.SUMMON_COST, "gold_summon_x10_cost": gd.GOLD_SUMMON_X10_COST,
             "trials": gd.TRIALS + gd.DUNGEON_TRIALS,
             "banner": banner_info(), "factions": gd.FACTIONS, "roles": gd.ROLES,
             "tags": gd.TAGS, "rarities": gd.RARITIES,
+            "enemy_templates": [gd.CATALOG_BY_ID.get(t["id"], t) for t in gd.NIGHTMARE_BOSS_TEMPLATES],
             "gem_costs": {
                 "summon": gd.GEM_SUMMON_COST,
                 "energy_refill_per_point": gd.GEM_ENERGY_REFILL_COST_PER_POINT,
@@ -746,7 +1051,9 @@ async def catalog():
             "pity_config": {
                 "soft_pity_start": gd.MYTHIC_SOFT_PITY_START,
                 "hard_pity": gd.MYTHIC_HARD_PITY,
+                "lr_hard_pity": gd.LR_HARD_PITY,
                 "featured_5050": gd.FEATURED_MYTHIC_5050,
+                "featured_5050_rarity": "GR",
                 "x10_guarantee_rarity": gd.X10_GUARANTEE_RARITY,
                 "pity_rarity": gd.TOP_RARITY,
                 "pity_currencies": ["gems", "ticket"],
@@ -760,6 +1067,20 @@ async def catalog():
             "craft_recipes": gd.CRAFT_RECIPES,
             "fusion_recipes": gd.FUSION_RECIPES,
             "exp_tome_gold_cost": gd.EXP_TOME_GOLD_COST,
+            "reforge_modifiers": gd.REFORGE_MODIFIERS,
+            "reforge_max_per_jutsu": gd.REFORGE_MAX_PER_JUTSU,
+            "production_categories": gd.FORGE_PRODUCTION_CATEGORIES,
+            "forge_max_level": gd.FORGE_MAX_LEVEL,
+            "progression_config": {
+                "ascension_ladder": prog.ASCENSION_LADDER,
+                "max_stars": prog.MAX_STARS,
+                "evolution_shard_costs": prog.EVOLUTION_SHARD_COST_BY_STAR,
+                "ascension_costs": prog.ASCENSION_COSTS,
+                "ascension_benefits": prog.ASCENSION_BENEFITS,
+                "elemental_essence_enabled": prog.ELEMENTAL_ESSENCE_ENABLED,
+                "element_essence": prog.ELEMENT_ESSENCE,
+                "star_bonus_per_star": gd.STAR_BONUS_PER_STAR,
+            },
             "dungeons": [
                 {**d, "tiers": [
                     {"id": t["id"], "tier": t["tier"], "name": t["name"], "enemies": t["enemies"],
@@ -784,13 +1105,171 @@ async def stages():
     # "your squad vs. this fight" without re-deriving formulas) and a short
     # `chapters` list of {chapter, name, lore} for the chapter navigator.
     # Neither touches STAGES itself — no stage/chapter data is invented.
-    enriched_stages = [
-        {**s, "recommended_power": sum(gd.ninja_power(e["template_id"], e["level"]) for e in s["enemies"])}
-        for s in gd.STAGES
-    ]
+    enriched_stages = []
+    for s in gd.STAGES:
+        enriched = gd.enrich_stage_enemies(s)
+        rp = sum(gd._enemy_power_with_gear(e) for e in enriched["enemies"])
+        enriched_stages.append({**enriched, "recommended_power": rp})
     chapter_nums = sorted(set(s["chapter"] for s in gd.STAGES))
     chapters = [{"chapter": c, **gd.chapter_meta(c)} for c in chapter_nums]
     return {"stages": enriched_stages, "boss_mechanics": gd.BOSS_MECHANICS, "chapters": chapters}
+
+
+# ---------------------------------------------------------------------------
+# Boss Hunt — global combat depth expansion endpoints
+# ---------------------------------------------------------------------------
+@api_router.get("/game/boss-hunt")
+async def boss_hunt_list():
+    """Returns all Boss Hunt boss configurations with their combat modifiers,
+    traits, and strategy hints for the UI."""
+    from boss_configs import get_all_boss_hunt_configs
+    from combat_modifiers import combat_modifiers_summary
+    bosses = []
+    for boss in get_all_boss_hunt_configs():
+        mods = boss.get("combat_modifiers", {})
+        summary = combat_modifiers_summary(mods)
+        bosses.append({
+            "id": boss["id"],
+            "name": boss["name"],
+            "title": boss.get("title", ""),
+            "template_id": boss["template_id"],
+            "element": boss["element"],
+            "rarity": boss.get("rarity", ""),
+            "level": boss.get("level", 60),
+            "difficulty": boss["difficulty"],
+            "traits": boss["traits"],
+            "strategy": boss["strategy"],
+            "vulnerability_hint": boss["vulnerability_hint"],
+            "archetype": boss["archetype"],
+            "boss_mechanic": boss.get("boss_mechanic"),
+            "escalating_damage": boss.get("escalating_damage", False),
+            "combat_summary": summary,
+            "rewards": boss.get("rewards", {}),
+        })
+    return {"bosses": bosses}
+
+
+@api_router.get("/game/team-synergy")
+async def team_synergy(user: dict = Depends(get_current_user)):
+    """Evaluates the player's current team composition and returns active
+    synergies + bonuses for the Team Builder UI."""
+    from team_synergy import get_synergy_bonuses_for_team
+    result = get_synergy_bonuses_for_team(user.get("team", []), user)
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Combat modifiers catalog — for UI display and debugging
+# ---------------------------------------------------------------------------
+@api_router.get("/game/combat-modifiers")
+async def combat_modifiers_catalog():
+    """Returns the enemy archetype catalog and combat modifier definitions
+    for documentation and UI purposes."""
+    from combat_modifiers import ENEMY_ARCHETYPES, combat_modifiers_summary
+    archetypes = []
+    for aid, arch in ENEMY_ARCHETYPES.items():
+        summary = combat_modifiers_summary(arch.get("modifiers", {}))
+        archetypes.append({
+            "id": aid,
+            "name": arch["name"],
+            "modifiers": arch["modifiers"],
+            "traits": arch.get("traits", []),
+            "weakness_hint": arch.get("weakness_hint", ""),
+            "summary": summary,
+        })
+    return {"archetypes": archetypes}
+
+
+@api_router.post("/game/boss-hunt/complete")
+async def boss_hunt_complete(body: dict, user: dict = Depends(get_current_user)):
+    """Complete a Boss Hunt battle and award rewards."""
+    from boss_configs import get_boss_hunt_config
+
+    boss_id = body.get("boss_id", "")
+    result = body.get("result", "lose")
+    participants = body.get("participants", [])
+    survivors = body.get("survivors", [])
+
+    boss_config = get_boss_hunt_config(boss_id)
+    if not boss_config:
+        raise FastAPIException(status_code=404, detail="Boss Hunt boss not found")
+
+    rewards = {"ryo": 0, "gems": 0, "exp": 0, "hero_exp": []}
+
+    if result == "win":
+        rarity_mult = {
+            "UR": 1.5, "LR": 2.5, "GR": 4.0,
+        }.get(boss_config.get("rarity", "UR"), 1.0)
+
+        base_rewards = boss_config.get("rewards", {})
+        rewards["ryo"] = round(base_rewards.get("ryo", 800) * rarity_mult)
+        rewards["gems"] = round(base_rewards.get("gems", 30) * rarity_mult)
+        rewards["exp"] = round(base_rewards.get("exp", 300) * rarity_mult)
+
+        # Apply rewards
+        user["ryo"] = user.get("ryo", 0) + rewards["ryo"]
+        user["gems"] = user.get("gems", 0) + rewards["gems"]
+
+        # Track cleared bosses
+        cleared_bosses = user.get("cleared_bosses", [])
+        is_first_clear = boss_id not in cleared_bosses
+        if is_first_clear:
+            cleared_bosses.append(boss_id)
+            # First-clear bonus
+            rewards["gems"] += 50
+            rewards["first_clear"] = True
+
+        # Boss Core drop — required for ultimate Transformation (LR -> GR)
+        inventory = user.get("inventory", {})
+        boss_core_qty = 2 if is_first_clear else 1
+        inventory["boss_core"] = inventory.get("boss_core", 0) + boss_core_qty
+        rewards["evolution_materials"] = {"boss_core": boss_core_qty}
+
+        # Signature Crysta drop — the boss's unique crystal.
+        # Uses the crystal_drop_rate from the boss config (very low, endgame).
+        crystal_reward = None
+        crystal_drop_rate = base_rewards.get("crystal_drop_rate", 1.0) / 100.0  # config stores as percentage
+        if rng.random() < crystal_drop_rate:
+            bc_instance = ex.roll_boss_crysta(boss_id)
+            if bc_instance:
+                user.setdefault("crystals", []).append(bc_instance)
+                crystal_reward = ex.crystal_public(bc_instance)
+                rewards["crystal"] = crystal_reward
+
+        await db.users.update_one({"_id": user["_id"]}, {
+            "$set": {"ryo": user["ryo"], "gems": user["gems"], "cleared_bosses": cleared_bosses,
+                     "inventory": inventory, "crystals": user.get("crystals", [])},
+        })
+
+    return {"result": result, "rewards": rewards, "profile": public_user(user)}
+
+
+@api_router.get("/game/crystas/collection")
+async def crysta_collection(user: dict = Depends(get_current_user)):
+    """Returns all signature Crysta definitions with the user's collection
+    status (obtained/not obtained) for the collection UI."""
+    from boss_crystas import BOSS_CRYSTAS
+    owned_ids = set()
+    for c in user.get("crystals", []):
+        bcid = c.get("boss_crysta_id")
+        if bcid:
+            owned_ids.add(bcid)
+    collection = []
+    for bc in BOSS_CRYSTAS:
+        collection.append({
+            "id": bc["id"],
+            "name": bc["name"],
+            "boss_name": bc["boss_name"],
+            "boss_id": bc["boss_id"],
+            "element": bc["element"],
+            "rarity": bc["rarity"],
+            "source": bc.get("source", "tsukuyomi"),
+            "description": bc["description"],
+            "main_stat": bc["main_stat"],
+            "combat_modifiers": bc.get("combat_modifiers", {}),
+            "obtained": bc["id"] in owned_ids,
+        })
+    return {"crystas": collection, "total": len(collection), "obtained": len(owned_ids)}
 
 
 @api_router.get("/game/profile")
@@ -863,14 +1342,42 @@ async def claim_login_reward(user: dict = Depends(get_current_user)):
     return {"profile": public_user(user), "reward": reward, "day": new_day}
 
 
-def _validate_battle_target(mode: str, target_id: str) -> None:
-    """Raises 404/400 if the requested stage/trial/boss/floor doesn't exist."""
+_SPIRE_PATH_ELEMENTS = {"fire": "Fire", "water": "Water", "earth": "Earth", "light": "Light", "dark": "Dark"}
+
+
+def _validate_spire_element(path: str, user: dict) -> None:
+    """Ensures every hero in the player's active team matches the elemental
+    Spire's required element.  Enforced server-side so it cannot be bypassed
+    via direct API calls, saved formations, or client tampering."""
+    required = _SPIRE_PATH_ELEMENTS.get(path)
+    if not required:
+        return
+    team = user.get("team", [])
+    for iid in team:
+        inst = next((n for n in user.get("ninjas", []) if n.get("instance_id") == iid), None)
+        if not inst:
+            continue
+        tmpl = gd.CATALOG_BY_ID.get(inst["template_id"])
+        if tmpl and tmpl.get("element") != required:
+            raise HTTPException(status_code=403, detail=f"{required.upper()} SPIRE requires a {required}-only team")
+
+
+def _validate_battle_target(mode: str, target_id: str, user: dict = None) -> None:
+    """Raises 404/400/403 if the requested stage/trial/boss/floor doesn't exist
+    or is locked."""
     if mode == "campaign" and target_id not in gd.STAGES_BY_ID:
         raise HTTPException(status_code=404, detail="Stage not found")
     if mode == "trial" and target_id not in gd.TRIALS_BY_ID:
         raise HTTPException(status_code=404, detail="Trial not found")
     if mode == "tsukuyomi" and target_id not in gd.TSUKUYOMI_BY_ID:
         raise HTTPException(status_code=404, detail="Nightmare not found")
+    if mode == "tsukuyomi" and user is not None:
+        boss = gd.TSUKUYOMI_BY_ID.get(target_id)
+        progress = user.get("tsukuyomi") or {}
+        highest_cleared = user.get("tsukuyomi_highest_cleared", 0)
+        status = gd.tsukuyomi_boss_status(boss, progress, highest_cleared)
+        if status == "locked":
+            raise HTTPException(status_code=403, detail=f"Clear all difficulties of Nightmare {boss['index'] - 1} to unlock this stage")
     if mode == "spire":
         try:
             if int(target_id) < 1:
@@ -887,7 +1394,11 @@ async def battle_start(body: BattleStartIn, user: dict = Depends(get_current_use
     mode = body.mode
     if mode not in gd.ENERGY_COST:
         raise HTTPException(status_code=400, detail="Invalid battle mode")
-    _validate_battle_target(mode, body.id)
+    _validate_battle_target(mode, body.id, user)
+
+    # Elemental Spire: enforce element-only team restriction at battle start
+    if mode == "spire" and body.spire_path != "normal":
+        _validate_spire_element(body.spire_path, user)
 
     cost = gd.ENERGY_COST[mode]
     new_energy = gd.spend_energy(user.get("energy"), cost)
@@ -992,14 +1503,17 @@ async def arena_battle_complete(body: ArenaBattleCompleteIn, user: dict = Depend
         hero_exp = distribute_hero_exp(
             user, body.participants or list(user.get("team", [])), body.survivors, gd.ARENA_WIN_REWARDS["hero_exp_base"]
         )
-        await grant_player_exp(user, gd.ARENA_WIN_REWARDS["hero_exp_base"])
+        level_up = await grant_player_exp(user, gd.ARENA_WIN_REWARDS["hero_exp_base"])
+        bump_mission(user, "any_win")
+        bump_mission(user, "arena_win")
         await db.users.update_one({"_id": user["_id"]}, {"$set": {
             "arena_rating": user["arena_rating"], "arena_wins": user["arena_wins"],
             "ryo": user["ryo"], "gems": user.get("gems", 0), "ninjas": user["ninjas"],
-            "level": user["level"], "exp": user["exp"],
+            "level": user["level"], "exp": user["exp"], "daily": user["daily"], "achievements": user.get("achievements"),
         }})
         return {"profile": public_user(user), "result": "win",
-                "rewards": {"ryo": gd.ARENA_WIN_REWARDS["ryo"], "gems": gems_gained, "hero_exp": hero_exp}}
+                "rewards": {"ryo": gd.ARENA_WIN_REWARDS["ryo"], "gems": gems_gained, "hero_exp": hero_exp},
+                "level_up": level_up}
     else:
         user["arena_rating"] = max(0, user.get("arena_rating", gd.ARENA_RATING_DEFAULT) - gd.ARENA_RATING_LOSS)
         user["arena_losses"] = user.get("arena_losses", 0) + 1
@@ -1039,7 +1553,7 @@ def _roll_battle_item_drops(user: dict, chapter: int, first_clear: bool) -> dict
 def _roll_battle_gear_drop(user: dict, chapter: int) -> Optional[dict]:
     """Campaign battles from Chapter 2+ have a flat chance to drop a gear
     piece (the long-term equipment loop), capped by GEAR_INVENTORY_CAP."""
-    if chapter < 2 or len(user.get("gear", [])) >= GEAR_INVENTORY_CAP or rng.random() >= 0.14:
+    if chapter < 2 or len(user.get("gear", [])) >= GEAR_INVENTORY_CAP or rng.random() >= 0.07:
         return None
     g = gd.roll_gear(min_tier=1, max_tier=min(1 + chapter // 3, 5), luck=min(0.5, chapter * 0.04))
     user.setdefault("gear", []).append(g)
@@ -1048,9 +1562,10 @@ def _roll_battle_gear_drop(user: dict, chapter: int) -> Optional[dict]:
 
 def _apply_campaign_first_clear_bonus(user: dict, stage: dict, stage_id: str, cleared: list,
                                        ninjas: list, rewards: dict) -> None:
-    """Grants the one-time first-clear bonus (bonus Ryo/Gems + a guaranteed
-    hero drop, if any) and marks the stage as cleared. Mutates `cleared`,
-    `ninjas` and `rewards` in place."""
+    """Grants the one-time first-clear bonus (bonus Ryo/Gems + items + a
+    hero drop if any) and marks the stage as cleared. Enforces the campaign
+    hero-reward rarity cap — UR/LR/GR heroes are NEVER granted from campaign.
+    Mutates `cleared`, `ninjas` and `rewards` in place."""
     cleared.append(stage_id)
     fc = stage.get("first_clear", {})
     user["ryo"] += fc.get("ryo", 0)
@@ -1058,10 +1573,28 @@ def _apply_campaign_first_clear_bonus(user: dict, stage: dict, stage_id: str, cl
     gems_gained = gd.first_clear_gems(stage.get("chapter", 1))
     user["gems"] = user.get("gems", 0) + gems_gained
     rewards["gems"] = gems_gained
+    # First-clear item bundle (materials, tickets, etc.)
+    fc_items = fc.get("items", {})
+    if fc_items:
+        inventory = user.get("inventory", {})
+        for iid, qty in fc_items.items():
+            inventory[iid] = inventory.get(iid, 0) + qty
+        user["inventory"] = inventory
+        merged = dict(rewards.get("items", {}))
+        for iid, qty in fc_items.items():
+            merged[iid] = merged.get(iid, 0) + qty
+        rewards["items"] = merged
+    # Hero reward — enforce chapter-based rarity cap
     drop = fc.get("ninja")
-    if drop and not any(i["template_id"] == drop for i in ninjas):
-        ninjas.append(new_ninja_instance(drop))
-        rewards["ninja"] = {"template_id": drop, "name": gd.CATALOG_BY_ID[drop]["name"], "rarity": gd.CATALOG_BY_ID[drop]["rarity"]}
+    if drop:
+        tmpl = gd.CATALOG_BY_ID.get(drop)
+        if tmpl:
+            chapter = stage.get("chapter", 1)
+            max_rarity = pp.campaign_hero_reward_max_rarity(chapter)
+            if gd.RARITY_ORDER.get(tmpl["rarity"], 0) <= gd.RARITY_ORDER.get(max_rarity, 0):
+                if not any(i["template_id"] == drop for i in ninjas):
+                    ninjas.append(new_ninja_instance(drop))
+                    rewards["ninja"] = {"template_id": drop, "name": tmpl["name"], "rarity": tmpl["rarity"]}
 
     # Chapter-completion bonus — when this first clear completes the entire
     # chapter (every stage in it now cleared) and the chapter bonus hasn't
@@ -1090,11 +1623,15 @@ async def battle_complete(body: BattleCompleteIn, user: dict = Depends(get_curre
     cleared = user.get("cleared_stages", [])
     first_clear = body.stage_id not in cleared
     chapter = stage.get("chapter", 1)
-    base_exp = stage["rewards"]["exp"]
+    # Difficulty exp multiplier — enemies are scaled client-side, but exp
+    # rewards are scaled server-side. Extreme is capped at x25 (not x100).
+    _diff_exp_mult = {"normal": 1, "hard": 2, "difficult": 10, "extreme": 25}
+    exp_mult = _diff_exp_mult.get(body.difficulty, 1)
+    base_exp = round(stage["rewards"]["exp"] * exp_mult)
     rewards = {"ryo": stage["rewards"]["ryo"], "gems": 0, "exp": base_exp, "ninja": None, "hero_exp": [], "items": {}}
 
     user["ryo"] = user.get("ryo", 0) + rewards["ryo"]
-    await grant_player_exp(user, base_exp)
+    level_up = await grant_player_exp(user, base_exp)
     user["wins"] = user.get("wins", 0) + 1
 
     # distribute hero EXP to participants (survivors full, fallen half)
@@ -1107,8 +1644,33 @@ async def battle_complete(body: BattleCompleteIn, user: dict = Depends(get_curre
     rewards["items"] = _roll_battle_item_drops(user, chapter, first_clear)
     inventory = user["inventory"]
 
+    # forge material drops — chapter-gated, boss-specific mats from boss stages
+    forge_drops = gd.roll_forge_drops(chapter, stage.get("is_boss", False), stage.get("boss_mechanic"), first_clear)
+    if forge_drops:
+        for iid, qty in forge_drops.items():
+            inventory[iid] = inventory.get(iid, 0) + qty
+        rewards.setdefault("forge_materials", {}).update(forge_drops)
+
+    # Evolution material — evo_essence drops from Campaign (foundation material)
+    evo_qty = 2 + chapter
+    if first_clear:
+        evo_qty += 3
+    inventory["evo_essence"] = inventory.get("evo_essence", 0) + evo_qty
+    rewards.setdefault("evolution_materials", {})["evo_essence"] = evo_qty
+
     # gear drops — battles from Chapter 2 onward can drop gear (long-term loop)
     rewards["gear"] = _roll_battle_gear_drop(user, chapter)
+
+    # Regular crystal drop — rare drop from Campaign (Chipped → Astral tiers).
+    # Rarer than gear (7%): ~2% base, scaling slightly with chapter depth.
+    # Boss crystas are NOT obtainable here — only regular stat crystals.
+    crystal_reward = None
+    if chapter >= 2 and rng.random() < 0.02 + min(0.01, chapter * 0.0005):
+        _crystal_diff = {"normal": "normal", "hard": "hard", "difficult": "nightmare", "extreme": "nightmare"}.get(body.difficulty, "normal")
+        _crystal_inst = ex.roll_crystal(_crystal_diff)
+        user.setdefault("crystals", []).append(_crystal_inst)
+        crystal_reward = ex.crystal_public(_crystal_inst)
+        rewards["crystal"] = crystal_reward
 
     if first_clear:
         _apply_campaign_first_clear_bonus(user, stage, body.stage_id, cleared, ninjas, rewards)
@@ -1124,10 +1686,11 @@ async def battle_complete(body: BattleCompleteIn, user: dict = Depends(get_curre
         {"$set": {"ryo": user["ryo"], "gems": user.get("gems", 0), "level": user["level"], "exp": user["exp"],
                   "ninjas": ninjas, "inventory": inventory, "cleared_stages": cleared, "wins": user["wins"],
                   "daily": user["daily"], "gear": user.get("gear", []),
-                  "cleared_chapters": user.get("cleared_chapters", [])}},
+                  "cleared_chapters": user.get("cleared_chapters", []),
+                  "crystals": user.get("crystals", [])}},
     )
     user["cleared_stages"] = cleared
-    return {"profile": public_user(user), "rewards": rewards, "result": "win", "first_clear": first_clear}
+    return {"profile": public_user(user), "rewards": rewards, "result": "win", "first_clear": first_clear, "level_up": level_up}
 
 
 def _rarity_pool(min_rarity: str = None, exclude_top: bool = True,
@@ -1141,12 +1704,16 @@ def _rarity_pool(min_rarity: str = None, exclude_top: bool = True,
     floor = gd.RARITY_ORDER[min_rarity] if min_rarity else -1
     out = []
     for tid, t in gd.CATALOG_BY_ID.items():
+        if t.get("is_nightmare_boss"):
+            continue
         ri = gd.RARITY_ORDER[t["rarity"]]
         if exclude_top and t["rarity"] == gd.TOP_RARITY:
             continue
         if ri >= floor:
-            w = weights[t["rarity"]]
-            if featured_id and tid == featured_id:
+            w = weights.get(t["rarity"], 0)
+            if w <= 0:
+                continue
+            if featured_id and tid == featured_id and t["rarity"] != "GR":
                 w = w * FEATURED_RATE_MULT
             out.append((tid, w))
     return out
@@ -1158,35 +1725,37 @@ def _weighted_choice(pool: list) -> str:
     return rng.choices(tids, weights=weights, k=1)[0]
 
 
-def _roll_top_rarity_pity(pity: dict, currency: str, featured: Optional[str],
-                          featured_is_top: bool, top: str) -> tuple:
-    """Evaluates the top-rarity pity roll for a single pull (GEM/TICKET
-    banners only). Mutates `pity` in place. Returns
-    (chosen_template_id_or_None, pity_note)."""
+def _roll_top_rarity_pity(pity: dict, currency: str, top: str) -> tuple:
+    """Evaluates the UR pity roll for a single pull (GEM/TICKET banners only).
+    UR has soft pity from pull 60 and hard pity at 90. Mutates `pity` in place.
+    Returns (chosen_template_id_or_None, pity_note)."""
     if currency not in ("gems", "ticket"):
         return None, None
-    counter = pity.get("gr", pity.get("mythic", 0)) + 1
-    if rng.random() >= gd.gr_chance(counter):
-        pity["gr"] = counter
+    counter = pity.get("ur", pity.get("gr", pity.get("mythic", 0))) + 1
+    if rng.random() >= gd.pity_chance(counter):
+        pity["ur"] = counter
         return None, None
 
-    chosen = None
-    pity_note = None
-    tops = [tid for tid, t in gd.CATALOG_BY_ID.items() if t["rarity"] == top]
-    if featured_is_top:
-        if pity.get("featured_guarantee"):
-            chosen = featured; pity["featured_guarantee"] = False; pity_note = "featured_guaranteed"
-        elif rng.random() < gd.FEATURED_MYTHIC_5050:
-            chosen = featured; pity_note = "featured_5050_won"
-        else:
-            others = [m for m in tops if m != featured] or tops
-            chosen = rng.choice(others); pity["featured_guarantee"] = True; pity_note = "featured_5050_lost"
-    else:
-        chosen = rng.choice(tops) if tops else None
-    pity["gr"] = 0
-    if counter >= gd.MYTHIC_HARD_PITY:
-        pity_note = pity_note or "hard_pity"
+    tops = [tid for tid, t in gd.CATALOG_BY_ID.items() if t["rarity"] == top and not t.get("is_nightmare_boss")]
+    chosen = rng.choice(tops) if tops else None
+    pity["ur"] = 0
+    pity_note = "hard_pity" if counter >= gd.MYTHIC_HARD_PITY else "pity"
     return chosen, pity_note
+
+
+def _apply_gr_featured_5050(chosen: str, featured: str, pity: dict) -> tuple:
+    """Applies the featured GR 50/50 system when a GR is pulled from the
+    normal pool. Returns (chosen_template_id, pity_note)."""
+    gr_pool = [tid for tid, t in gd.CATALOG_BY_ID.items()
+              if t["rarity"] == "GR" and not t.get("is_nightmare_boss")]
+    non_featured = [tid for tid in gr_pool if tid != featured] or gr_pool
+    if pity.get("featured_guarantee"):
+        pity["featured_guarantee"] = False
+        return featured, "featured_guaranteed"
+    if rng.random() < gd.FEATURED_MYTHIC_5050:
+        return featured, "featured_5050_won"
+    pity["featured_guarantee"] = True
+    return rng.choice(non_featured), "featured_5050_lost"
 
 
 def _grant_summoned_hero(user: dict, chosen: str) -> tuple:
@@ -1206,28 +1775,57 @@ def _grant_summoned_hero(user: dict, chosen: str) -> tuple:
 
 def _pull_once(user: dict, pity: dict, currency: str = "gems", force_sr_plus: bool = False) -> dict:
     """Executes ONE gacha pull.
-    - GEM / TICKET banner: GR (top tier) pity — base rate, soft-pity ramp, hard
-      pity guarantee. A natural GR resets the counter. Featured GR is 50/50
-      with a guarantee after a loss (state on `pity.featured_guarantee`).
+    - GEM / TICKET banner: UR pity (soft 60, hard 90) + LR pity (hard 180).
+      GR has no pity — natural pull only with featured 50/50.
     - GOLD / RYO banner: NO pity and much lower rare rates (via GOLD weights).
-    Rate-up is applied multiplicatively inside `_rarity_pool` (never a flat
-    chance). Mutates `pity`/`user`; returns the result dict."""
+    Mutates `pity`/`user`; returns the result dict."""
     top = gd.TOP_RARITY
     featured = FEATURED_BANNER["template_id"]
     featured_tmpl = gd.CATALOG_BY_ID.get(featured) if featured else None
-    featured_is_top = bool(featured_tmpl and featured_tmpl["rarity"] == top)
+    featured_is_gr = bool(featured_tmpl and featured_tmpl["rarity"] == "GR")
 
-    chosen, pity_note = _roll_top_rarity_pity(pity, currency, featured, featured_is_top, top)
+    # Increment LR pity counter every pull (resets when LR is obtained)
+    if currency in ("gems", "ticket"):
+        pity["lr"] = pity.get("lr", 0) + 1
+
+    # 1. UR pity check (gems/ticket only)
+    chosen, pity_note = _roll_top_rarity_pity(pity, currency, top)
+
+    # 2. LR pity check — hard pity at 180 (gems/ticket only)
+    if chosen is None and currency in ("gems", "ticket") and pity.get("lr", 0) >= gd.LR_HARD_PITY:
+        lr_pool = [tid for tid, t in gd.CATALOG_BY_ID.items()
+                   if t["rarity"] == "LR" and not t.get("is_nightmare_boss")]
+        if lr_pool:
+            chosen = rng.choice(lr_pool)
+            pity["lr"] = 0
+            pity_note = "lr_hard_pity"
+
+    # 3. Normal pool pull
     if chosen is None:
         pool = _rarity_pool(min_rarity=gd.X10_GUARANTEE_RARITY if force_sr_plus else None,
                             currency=currency, featured_id=featured)
         chosen = _weighted_choice(pool)
+        pulled_rarity = gd.CATALOG_BY_ID[chosen]["rarity"]
+        # Reset LR counter on natural LR pull
+        if pulled_rarity == "LR":
+            pity["lr"] = 0
+        # Apply featured GR 50/50
+        if pulled_rarity == "GR" and featured_is_gr:
+            chosen, pity_note = _apply_gr_featured_5050(chosen, featured, pity)
+
     pity["total_pulls"] = pity.get("total_pulls", 0) + 1
 
     tmpl, is_duplicate, shards_gained = _grant_summoned_hero(user, chosen)
     return {"template_id": chosen, "name": tmpl["name"], "rarity": tmpl["rarity"],
             "element": tmpl["element"], "role": tmpl["role"], "portrait": tmpl["portrait"],
             "duplicate": is_duplicate, "shards_gained": shards_gained, "pity_note": pity_note}
+
+
+def _gold_summon_cost(count: int) -> int:
+    """Total Ryo cost for `count` gold summons. x10 = 10x single cost."""
+    if count >= 10:
+        return gd.GOLD_SUMMON_X10_COST
+    return gd.SUMMON_COST * count
 
 
 def _validate_summon_funds(user: dict, inventory: dict, currency: str, count: int) -> None:
@@ -1238,8 +1836,10 @@ def _validate_summon_funds(user: dict, inventory: dict, currency: str, count: in
     elif currency == "gems":
         if user.get("gems", 0) < gd.GEM_SUMMON_COST * count:
             raise HTTPException(status_code=400, detail=f"Not enough Gems — need {gd.GEM_SUMMON_COST * count}")
-    elif user.get("ryo", 0) < gd.SUMMON_COST * count:
-        raise HTTPException(status_code=400, detail=f"Not enough Ryo — need {gd.SUMMON_COST * count}")
+    else:
+        cost = _gold_summon_cost(count)
+        if user.get("ryo", 0) < cost:
+            raise HTTPException(status_code=400, detail=f"Not enough Ryo — need {cost}")
 
 
 def _deduct_summon_cost(user: dict, inventory: dict, currency: str, count: int) -> None:
@@ -1250,7 +1850,7 @@ def _deduct_summon_cost(user: dict, inventory: dict, currency: str, count: int) 
     elif currency == "gems":
         user["gems"] = user.get("gems", 0) - gd.GEM_SUMMON_COST * count
     else:
-        user["ryo"] -= gd.SUMMON_COST * count
+        user["ryo"] -= _gold_summon_cost(count)
 
 
 @api_router.post("/game/summon")
@@ -1280,90 +1880,230 @@ async def summon(body: SummonIn, user: dict = Depends(get_current_user)):
 
 
 # ---------------------------------------------------------------------------
-# Newbie Summon — a one-time FREE ×10 with re-rolls.
+# Beginner Summon — one-time ×10 newbie banner. Re-roll up to
+# BEGINNER_MAX_REROLLS times, pin up to BEGINNER_MAX_LOCKS cards (survive
+# rerolls), claim to grant the shown 10 and end it forever.
 # ---------------------------------------------------------------------------
-def _newbie_roll_x10(user: dict) -> list:
-    """Rolls a 10-pull for the newbie banner WITHOUT committing anything to
-    the roster (the results are held in a server-side session and only
-    granted on the player's "keep"). Uses the Gem-banner pool including the
-    top rarity (no pity — it's a single gift), with the standard ×10 SR+
-    guarantee. Duplicate flags reflect the current roster for display only."""
-    owned = {n["template_id"] for n in user.get("ninjas", [])}
+class BeginnerLockIn(BaseModel):
+    index: int
+
+
+def _beginner_pull_once() -> str:
+    pool = gd.beginner_pool()
+    tids = [p[0] for p in pool]
+    weights = [p[1] for p in pool]
+    return rng.choices(tids, weights=weights, k=1)[0]
+
+
+@api_router.post("/game/beginner/summon")
+async def beginner_summon(user: dict = Depends(get_current_user)):
+    ensure_beginner_state(user)
+    b = user["beginner"]
+    if b.get("finished"):
+        raise HTTPException(status_code=400, detail="Beginner summon already completed")
+    if b.get("rolls_used", 0) >= gd.BEGINNER_MAX_REROLLS:
+        raise HTTPException(status_code=400, detail="No rerolls remaining — claim your results")
+    locked = list(b.get("locked", []))
+    current = list(b.get("current", []))
+    if len(current) < gd.BEGINNER_PULL_COUNT:
+        current = current + [None] * (gd.BEGINNER_PULL_COUNT - len(current))
+    new_current = []
+    for i in range(gd.BEGINNER_PULL_COUNT):
+        if i in locked and current[i] is not None:
+            new_current.append(current[i])
+        else:
+            new_current.append(_beginner_pull_once())
+    b["current"] = new_current
+    b["locked"] = [i for i in locked if i < gd.BEGINNER_PULL_COUNT]
+    b["rolls_used"] = b.get("rolls_used", 0) + 1
+    user["beginner"] = b
+    await db.users.update_one({"_id": user["_id"]}, {"$set": {"beginner": b}})
+    return {"profile": public_user(user), "beginner": beginner_public(user)}
+
+
+@api_router.post("/game/beginner/lock")
+async def beginner_lock(body: BeginnerLockIn, user: dict = Depends(get_current_user)):
+    ensure_beginner_state(user)
+    b = user["beginner"]
+    if b.get("finished"):
+        raise HTTPException(status_code=400, detail="Beginner summon already completed")
+    current = b.get("current", [])
+    if not current:
+        raise HTTPException(status_code=400, detail="Summon first before locking")
+    if body.index < 0 or body.index >= len(current):
+        raise HTTPException(status_code=400, detail="Invalid card index")
+    locked = list(b.get("locked", []))
+    if body.index in locked:
+        locked = [i for i in locked if i != body.index]
+    else:
+        if len(locked) >= gd.BEGINNER_MAX_LOCKS:
+            raise HTTPException(status_code=400, detail=f"Maximum {gd.BEGINNER_MAX_LOCKS} locks reached")
+        locked.append(body.index)
+    b["locked"] = locked
+    user["beginner"] = b
+    await db.users.update_one({"_id": user["_id"]}, {"$set": {"beginner": b}})
+    return {"profile": public_user(user), "beginner": beginner_public(user)}
+
+
+@api_router.post("/game/beginner/claim")
+async def beginner_claim(user: dict = Depends(get_current_user)):
+    ensure_beginner_state(user)
+    b = user["beginner"]
+    if b.get("finished"):
+        raise HTTPException(status_code=400, detail="Beginner summon already completed")
+    current = b.get("current", [])
+    if len(current) < gd.BEGINNER_PULL_COUNT:
+        raise HTTPException(status_code=400, detail="Summon first before claiming")
     results = []
-    for i in range(10):
-        force = (i == 9 and not any(
-            gd.RARITY_ORDER[r["rarity"]] >= gd.RARITY_ORDER[gd.X10_GUARANTEE_RARITY] for r in results))
-        pool = _rarity_pool(min_rarity=gd.X10_GUARANTEE_RARITY if force else None,
-                            currency="gems", exclude_top=False)
-        chosen = _weighted_choice(pool)
-        tmpl = gd.CATALOG_BY_ID[chosen]
-        is_dup = chosen in owned
-        shards = gd.SHARD_YIELD_PER_DUPLICATE.get(tmpl["rarity"], 0) if is_dup else 0
-        results.append({
-            "template_id": chosen, "name": tmpl["name"], "rarity": tmpl["rarity"],
-            "element": tmpl["element"], "role": tmpl["role"], "portrait": tmpl["portrait"],
-            "duplicate": is_dup, "shards_gained": shards, "pity_note": None,
-        })
-    return results
+    for tid in current:
+        tmpl, is_dup, shards = _grant_summoned_hero(user, tid)
+        results.append({"template_id": tid, "name": tmpl["name"], "rarity": tmpl["rarity"],
+                        "element": tmpl["element"], "role": tmpl["role"], "portrait": tmpl["portrait"],
+                        "duplicate": is_dup, "shards_gained": shards})
+    b["finished"] = True
+    b["current"] = []
+    b["locked"] = []
+    user["beginner"] = b
+    bump_mission(user, "summon", gd.BEGINNER_PULL_COUNT)
+    bump_achievement(user, "beginner_claim", 1)
+    await db.users.update_one({"_id": user["_id"]}, {"$set": {
+        "ninjas": user["ninjas"], "hero_shards": user.get("hero_shards", {}),
+        "beginner": b, "daily": user["daily"], "achievements": user.get("achievements")}})
+    return {"profile": public_user(user), "results": results}
 
 
-@api_router.post("/game/summon/newbie")
-async def newbie_summon(body: NewbieSummonIn, user: dict = Depends(get_current_user)):
-    """Beginner ×10 summon with re-rolls.
+# ---------------------------------------------------------------------------
+# Free Daily Summons — 1 free Gem-banner pull + 3 free Ryo-banner pulls/day.
+# ---------------------------------------------------------------------------
+class FreeSummonIn(BaseModel):
+    currency: str  # "gem" | "coin"
 
-    - peek: returns the current pending session (for resuming an in-progress
-      newbie summon) without spending a re-roll.
-    - roll: spends one roll (the first, or a re-roll up to the cap) and
-      stores the new results as the pending session.
-    - keep: commits the pending session's heroes to the roster, locks the
-      newbie summon as used, and clears the session.
+
+@api_router.post("/game/summon/free")
+async def free_summon(body: FreeSummonIn, user: dict = Depends(get_current_user)):
+    ensure_free_summon_state(user)
+    fs = user["free_summons"]
+    currency = "gems" if body.currency == "gem" else "ryo"
+    if currency == "gems":
+        if fs.get("gem_used", 0) >= gd.FREE_GEM_SUMMONS_PER_DAY:
+            raise HTTPException(status_code=400, detail="No free Gem summon left today")
+        fs["gem_used"] = fs.get("gem_used", 0) + 1
+    else:
+        if fs.get("coin_used", 0) >= gd.FREE_COIN_SUMMONS_PER_DAY:
+            raise HTTPException(status_code=400, detail="No free Ryo summons left today")
+        fs["coin_used"] = fs.get("coin_used", 0) + 1
+    pity = user.get("pity") or gd.fresh_pity_state()
+    result = _pull_once(user, pity, currency=currency)
+    user["pity"] = pity
+    bump_mission(user, "summon", 1)
+    await db.users.update_one({"_id": user["_id"]}, {"$set": {
+        "ninjas": user["ninjas"], "hero_shards": user.get("hero_shards", {}), "pity": pity,
+        "free_summons": fs, "daily": user["daily"], "achievements": user.get("achievements")}})
+    return {"profile": public_user(user), "result": result}
+
+
+# ---------------------------------------------------------------------------
+# STEP-UP SUMMON — a free x10 unlocked every 10 player levels (1, 10, 20 ...)
+# with tripled (3x) base rates for SSR and above. One claim per milestone.
+# ---------------------------------------------------------------------------
+@api_router.get("/game/summon/stepup")
+async def stepup_status(user: dict = Depends(get_current_user)):
+    return {"stepup": stepup_public(user)}
+
+
+@api_router.post("/game/summon/stepup")
+async def stepup_claim(user: dict = Depends(get_current_user)):
+    level = user.get("level", 1)
+    used = _stepup_used(user)
+    available = ex.stepup_available_count(level, used)
+    if available <= 0:
+        raise HTTPException(status_code=400, detail=f"No Step-Up summons available — reach level {ex.stepup_next_milestone(level)} for your next free x10")
+
+    pity = user.get("pity") or gd.fresh_pity_state()
+    pool = ex.stepup_pool(featured_id=FEATURED_BANNER.get("template_id"))
+    results = []
+    for i in range(ex.STEPUP_PULL_COUNT):
+        # x10 guarantee: the final pull is forced SR+ if none appeared yet.
+        force = (i == ex.STEPUP_PULL_COUNT - 1 and
+                 not any(gd.RARITY_ORDER[r["rarity"]] >= gd.RARITY_ORDER[gd.X10_GUARANTEE_RARITY]
+                        for r in results))
+        if force:
+            sr_pool = [(tid, w) for tid, w in pool
+                       if gd.RARITY_ORDER[gd.CATALOG_BY_ID[tid]["rarity"]] >= gd.RARITY_ORDER[gd.X10_GUARANTEE_RARITY]]
+            chosen = _weighted_choice(sr_pool) if sr_pool else _weighted_choice(pool)
+        else:
+            chosen = _weighted_choice(pool)
+        tmpl, is_dup, shards = _grant_summoned_hero(user, chosen)
+        results.append({"template_id": chosen, "name": tmpl["name"], "rarity": tmpl["rarity"],
+                        "element": tmpl["element"], "role": tmpl["role"], "portrait": tmpl["portrait"],
+                        "duplicate": is_dup, "shards_gained": shards})
+        pity["total_pulls"] = pity.get("total_pulls", 0) + 1
+
+    user["step_up_summons_used"] = used + 1
+    user["pity"] = pity
+    bump_mission(user, "summon", ex.STEPUP_PULL_COUNT)
+    update_doc = {
+        "ninjas": user["ninjas"], "hero_shards": user.get("hero_shards", {}),
+        "pity": pity, "step_up_summons_used": used + 1,
+        "daily": user["daily"], "achievements": user.get("achievements"),
+    }
+    # Clean up legacy stepup_claimed list if it still exists
+    if "stepup_claimed" in user:
+        user.pop("stepup_claimed", None)
+        await db.users.update_one({"_id": user["_id"]}, {"$set": update_doc, "$unset": {"stepup_claimed": ""}})
+    else:
+        await db.users.update_one({"_id": user["_id"]}, {"$set": update_doc})
+    return {"profile": public_user(user), "results": results}
+
+
+# ---------------------------------------------------------------------------
+# Achievements — long-term goals granting currency + stat-boost items.
+# ---------------------------------------------------------------------------
+@api_router.get("/game/achievements")
+async def get_achievements(user: dict = Depends(get_current_user)):
+    return {"achievements": achievements_public(user)}
+
+
+@api_router.post("/game/achievements/claim/{achievement_id}")
+async def claim_achievement(achievement_id: str, user: dict = Depends(get_current_user)):
+    a = gd.ACHIEVEMENTS_BY_ID.get(achievement_id)
+    if not a:
+        raise HTTPException(status_code=404, detail="Achievement not found")
+    ensure_achievements_state(user)
+    ach = user["achievements"]
+    st = ach.get(achievement_id, {"progress": 0, "claimed": False})
+    if st.get("claimed"):
+        raise HTTPException(status_code=400, detail="Reward already claimed")
+    if "metric" in a:
+        progress = min(a["target"], gd.achievement_metric(user, a["metric"]))
+    else:
+        progress = min(a["target"], st.get("progress", 0))
+    if progress < a["target"]:
+        raise HTTPException(status_code=400, detail="Achievement not complete yet")
+    reward = a["reward"]
+    user["ryo"] = user.get("ryo", 0) + reward.get("ryo", 0)
+    user["gems"] = user.get("gems", 0) + reward.get("gems", 0)
+    inventory = user.get("inventory", {})
+    for iid, qty in reward.get("items", {}).items():
+        inventory[iid] = inventory.get(iid, 0) + qty
+    user["inventory"] = inventory
+    st["claimed"] = True
+    if "metric" not in a:
+        st["progress"] = progress
+    ach[achievement_id] = st
+    await db.users.update_one({"_id": user["_id"]}, {"$set": {
+        "ryo": user["ryo"], "gems": user["gems"], "inventory": inventory, "achievements": ach}})
+    return {"profile": public_user(user), "reward": reward}
+
+
+async def _do_evolve(instance_id: str, user: dict, method: str = "shards", fodder_ids: Optional[List[str]] = None) -> dict:
+    """Evolution star breakthrough. Players choose ONE route:
+    1) hero-specific shards, or 2) same-element R/SR/optional SSR hero fodder.
+    Ryo and the non-shard evolution materials remain shared requirements.
     """
-    st = user.get("newbie_summon") or {"used": False, "session": None, "attempts": 0}
-    if st.get("used"):
-        raise HTTPException(status_code=400, detail="Newbie summon already used")
-    max_rolls = 1 + gd.NEWBIE_SUMMON_MAX_REROLLS
-    session = st.get("session")
-    attempts = st.get("attempts", 0)
-
-    if body.action == "peek":
-        results = session.get("results") if session else None
-        return {"results": results, "attempts": attempts, "max_rolls": max_rolls,
-                "retries_left": max(0, max_rolls - attempts), "locked": attempts >= max_rolls}
-
-    if body.action == "keep":
-        if not session or not session.get("results"):
-            raise HTTPException(status_code=400, detail="No newbie summon results to keep")
-        results = session["results"]
-        # Commit the pending heroes now (duplicates within the batch convert
-        # to shards via _grant_summoned_hero's roster check).
-        for r in results:
-            _grant_summoned_hero(user, r["template_id"])
-        st = {"used": True, "session": None, "attempts": attempts}
-        user["newbie_summon"] = st
-        bump_mission(user, "summon", 10)
-        await db.users.update_one({"_id": user["_id"]}, {"$set": {
-            "ninjas": user["ninjas"], "hero_shards": user.get("hero_shards", {}),
-            "daily": user["daily"], "newbie_summon": st}})
-        return {"profile": public_user(user), "results": results, "used": True,
-                "attempts": attempts, "max_rolls": max_rolls}
-
-    # default: roll
-    if session and attempts >= max_rolls:
-        raise HTTPException(status_code=400, detail="No re-rolls left — keep your current results")
-    attempts += 1
-    results = _newbie_roll_x10(user)
-    locked = attempts >= max_rolls
-    st = {"used": False, "session": {"results": results, "attempts": attempts}, "attempts": attempts}
-    user["newbie_summon"] = st
-    await db.users.update_one({"_id": user["_id"]}, {"$set": {"newbie_summon": st}})
-    return {"results": results, "attempts": attempts, "max_rolls": max_rolls,
-            "retries_left": max(0, max_rolls - attempts), "locked": locked}
-
-
-async def _do_evolve(instance_id: str, user: dict) -> dict:
-    """Evolution (star breakthrough) — the ONLY way to raise stars. Early
-    stars burn duplicate shards + ryo; stars 4-6 additionally require rare
-    evolution materials (Evolution Essence / Celestial Cores)."""
+    method = (method or "shards").lower()
+    if method not in {"shards", "fodder"}:
+        raise HTTPException(status_code=400, detail="Invalid Evolution method")
     inst = next((i for i in user.get("ninjas", []) if i["instance_id"] == instance_id), None)
     if not inst:
         raise HTTPException(status_code=404, detail="Hero not found")
@@ -1371,40 +2111,120 @@ async def _do_evolve(instance_id: str, user: dict) -> dict:
     if not tmpl:
         raise HTTPException(status_code=404, detail="Hero template not found")
     stars = inst.get("stars", 1)
-    if stars >= gd.STAR_LEVEL_MAX:
-        raise HTTPException(status_code=400, detail="This hero is already at maximum evolution")
-    cost = gd.evolution_cost(tmpl["rarity"], stars)
+    rarity = ex.effective_rarity(inst, tmpl)
+    stars_max = gd.max_stars_for_rarity(rarity)
+    if stars >= stars_max:
+        raise HTTPException(status_code=400, detail="This hero is already at maximum evolution for its rarity — Ascend to raise the cap")
+    cost = gd.evolution_cost(rarity, stars, tmpl.get("element"))
+    if not cost:
+        raise HTTPException(status_code=400, detail="Evolution is unavailable for this hero")
+
     hero_shards = user.setdefault("hero_shards", {})
     inventory = user.get("inventory", {})
-    have_shards = hero_shards.get(inst["template_id"], 0)
-    if have_shards < cost["shards"]:
-        raise HTTPException(status_code=400, detail=f"Not enough shards ({have_shards}/{cost['shards']})")
+    team_ids = user.get("team", [])
+    if method == "shards":
+        have_shards = hero_shards.get(inst["template_id"], 0)
+        if have_shards < cost["shards"]:
+            raise HTTPException(status_code=400, detail=f"Not enough shards ({have_shards}/{cost['shards']})")
+    else:
+        req = evo_mat.get_fodder_requirement(stars)
+        protected_gear_ids = {g.get("equipped_by") for g in user.get("gear", []) if g.get("equipped_by")}
+        ok, msg, selected, total = evo_mat.validate_fodder_selection(
+            user.get("ninjas", []), instance_id, tmpl.get("element"), fodder_ids or [], team_ids, protected_gear_ids
+        )
+        if not ok:
+            raise HTTPException(status_code=400, detail=msg)
+        if total < req["value"]:
+            raise HTTPException(status_code=400, detail=f"Not enough Evolution material value ({total}/{req['value']})")
+
     if user.get("ryo", 0) < cost["ryo"]:
         raise HTTPException(status_code=400, detail=f"Not enough Ryo — need {cost['ryo']}")
     for iid, qty in cost["items"].items():
         if inventory.get(iid, 0) < qty:
             name = gd.ITEMS.get(iid, {}).get("name", iid)
             raise HTTPException(status_code=400, detail=f"Not enough {name} ({inventory.get(iid, 0)}/{qty})")
-    hero_shards[inst["template_id"]] = have_shards - cost["shards"]
+
+    # Deduct exactly one selected route.
+    if method == "shards":
+        hero_shards[inst["template_id"]] = hero_shards.get(inst["template_id"], 0) - cost["shards"]
+    else:
+        selected_ids = list(fodder_ids or [])
+        selected_set = set(selected_ids)
+        # Preserve exact consumed instances so the existing Revert feature can
+        # refund fodder evolutions without fabricating new heroes.
+        history = inst.setdefault("evolution_fodder_history", [])
+        history.append({"from_star": stars, "fodder": [dict(n) for n in selected]})
+        user["ninjas"] = [n for n in user.get("ninjas", []) if n.get("instance_id") not in selected_set]
     user["ryo"] -= cost["ryo"]
     for iid, qty in cost["items"].items():
         inventory[iid] -= qty
     inst["stars"] = stars + 1
     user["inventory"] = inventory
+    bump_mission(user, "evolve")
     await db.users.update_one({"_id": user["_id"]}, {"$set": {
-        "ninjas": user["ninjas"], "hero_shards": hero_shards, "ryo": user["ryo"], "inventory": inventory}})
-    return {"profile": public_user(user), "instance_id": inst["instance_id"], "stars": inst["stars"]}
+        "ninjas": user["ninjas"], "hero_shards": hero_shards, "ryo": user["ryo"], "inventory": inventory,
+        "daily": user["daily"], "achievements": user.get("achievements")}})
+    return {"profile": public_user(user), "instance_id": inst["instance_id"], "stars": inst["stars"], "method": method}
 
 
 @api_router.post("/game/hero/evolve")
 async def evolve_hero(body: EvolveIn, user: dict = Depends(get_current_user)):
-    return await _do_evolve(body.instance_id, user)
+    return await _do_evolve(body.instance_id, user, body.method, body.fodder_ids)
 
 
 @api_router.post("/game/hero/star-up")
 async def star_up(body: StarUpIn, user: dict = Depends(get_current_user)):
-    """Legacy route — kept for compatibility; now runs the Evolution system."""
-    return await _do_evolve(body.instance_id, user)
+    """Legacy route — kept for compatibility; defaults to Hero Shards."""
+    return await _do_evolve(body.instance_id, user, "shards", [])
+
+
+@api_router.post("/game/hero/transcend")
+async def transcend_hero(body: TranscendIn, user: dict = Depends(get_current_user)):
+    """Rarity Ascension — raise a hero's rarity tier by one up the ladder
+    (R -> SR -> SSR -> UR -> LR -> GR). Stars carry forward (they are NOT
+    reset); the hero simply gains a higher star cap + recomputed base stats
+    for the new tier. Requires the hero to be at its current rarity's star
+    cap. Costs hero shards + Ryo (+ elemental essence when enabled)."""
+    inst = next((i for i in user.get("ninjas", []) if i["instance_id"] == body.instance_id), None)
+    if not inst:
+        raise HTTPException(status_code=404, detail="Hero not found")
+    tmpl = gd.CATALOG_BY_ID.get(inst["template_id"])
+    if not tmpl:
+        raise HTTPException(status_code=404, detail="Hero template not found")
+    cur_rarity = ex.effective_rarity(inst, tmpl)
+    stars = inst.get("stars", 1)
+    stars_max = gd.max_stars_for_rarity(cur_rarity)
+    if stars < stars_max:
+        raise HTTPException(status_code=400, detail=f"Reach {stars_max}\u2605 (max stars for {cur_rarity}) before ascending")
+    cost = ex.transcendence_cost(cur_rarity, tmpl.get("element"))
+    if not cost:
+        raise HTTPException(status_code=400, detail="This hero has already reached the GR rarity cap")
+    hero_shards = user.setdefault("hero_shards", {})
+    have_shards = hero_shards.get(inst["template_id"], 0)
+    if have_shards < cost["shards"]:
+        raise HTTPException(status_code=400, detail=f"Not enough shards ({have_shards}/{cost['shards']})")
+    if user.get("ryo", 0) < cost["ryo"]:
+        raise HTTPException(status_code=400, detail=f"Not enough Ryo — need {cost['ryo']}")
+    inventory = user.get("inventory", {})
+    for iid, qty in cost["items"].items():
+        if inventory.get(iid, 0) < qty:
+            name = gd.ITEMS.get(iid, {}).get("name", iid)
+            raise HTTPException(status_code=400, detail=f"Not enough {name} ({inventory.get(iid, 0)}/{qty})")
+    # Deduct resources (single atomic pass — no duplicate deductions).
+    hero_shards[inst["template_id"]] = have_shards - cost["shards"]
+    user["ryo"] -= cost["ryo"]
+    for iid, qty in cost["items"].items():
+        inventory[iid] -= qty
+    # Stars carry forward — only the rarity (and its higher star cap) changes.
+    inst["evolved_rarity"] = cost["target"]
+    user["inventory"] = inventory
+    bump_mission(user, "evolve")
+    await db.users.update_one({"_id": user["_id"]}, {"$set": {
+        "ninjas": user["ninjas"], "hero_shards": hero_shards, "ryo": user["ryo"], "inventory": inventory,
+        "daily": user["daily"], "achievements": user.get("achievements")}})
+    return {"profile": public_user(user), "instance_id": inst["instance_id"],
+            "new_rarity": cost["target"], "prev_rarity": cur_rarity,
+            "stars": stars, "ascended": True}
 
 
 @api_router.post("/game/hero/use-exp")
@@ -1467,7 +2287,8 @@ async def ascend_hero(body: AscendIn, user: dict = Depends(get_current_user)):
     user["ryo"] -= cost["ryo"]
     inst["ascension"] = asc + 1
     user["inventory"] = inventory
-    await db.users.update_one({"_id": user["_id"]}, {"$set": {"ninjas": user["ninjas"], "inventory": inventory, "ryo": user["ryo"]}})
+    bump_mission(user, "ascend")
+    await db.users.update_one({"_id": user["_id"]}, {"$set": {"ninjas": user["ninjas"], "inventory": inventory, "ryo": user["ryo"], "daily": user["daily"], "achievements": user.get("achievements")}})
     return public_user(user)
 
 
@@ -1495,11 +2316,194 @@ async def skill_up(body: StarUpIn, user: dict = Depends(get_current_user)):
     hero_shards[inst["template_id"]] = have - cost["shards"]
     user["ryo"] -= cost["ryo"]
     inst["skill_rank"] = rank + 1
-    unlocked_passive = (rank + 1) == gd.PASSIVE_UNLOCK_RANK
+    unlocked_passive = (rank + 1) == gd.passive_unlock_rank(tmpl["rarity"])
     await db.users.update_one({"_id": user["_id"]}, {"$set": {
         "ninjas": user["ninjas"], "hero_shards": hero_shards, "ryo": user["ryo"]}})
     return {"profile": public_user(user), "instance_id": inst["instance_id"],
             "skill_rank": inst["skill_rank"], "unlocked_passive": unlocked_passive}
+
+
+@api_router.post("/game/hero/reforge")
+async def reforge_skill(body: ReforgeIn, user: dict = Depends(get_current_user)):
+    """Refine one of a hero's active jutsus with a combat modifier (burn,
+    stun, extra damage, etc.) by spending duplicate hero shards + Ryo. Each
+    reforge permanently adds the modifier to that jutsu; the combat engine
+    merges it into the jutsu's `effects`/power at battle-build time."""
+    inst = next((i for i in user.get("ninjas", []) if i["instance_id"] == body.instance_id), None)
+    if not inst:
+        raise HTTPException(status_code=404, detail="Hero not found")
+    tmpl = gd.CATALOG_BY_ID.get(inst["template_id"])
+    if not tmpl:
+        raise HTTPException(status_code=404, detail="Hero template not found")
+    jutsu = next((j for j in tmpl["jutsus"] if j["id"] == body.jutsu_id), None)
+    if not jutsu:
+        raise HTTPException(status_code=400, detail="Jutsu not found on this hero")
+    if jutsu["type"] not in ("attack", "aoe", "heal"):
+        raise HTTPException(status_code=400, detail="Only active jutsus can be reforged")
+    mod = gd.REFORGE_MODIFIERS.get(body.modifier_id)
+    if not mod:
+        raise HTTPException(status_code=400, detail="Unknown reforge modifier")
+
+    reforge = inst.setdefault("reforge", {})
+    jmods = reforge.setdefault(body.jutsu_id, [])
+    if body.modifier_id in jmods:
+        raise HTTPException(status_code=400, detail="Modifier already applied to this jutsu")
+    if len(jmods) >= gd.REFORGE_MAX_PER_JUTSU:
+        raise HTTPException(status_code=400, detail="This jutsu has reached its reforge capacity")
+
+    cost = gd.reforge_cost(tmpl["rarity"], gd.reforge_total(reforge))
+    hero_shards = user.setdefault("hero_shards", {})
+    have = hero_shards.get(inst["template_id"], 0)
+    if have < cost["shards"]:
+        raise HTTPException(status_code=400, detail=f"Not enough shards ({have}/{cost['shards']})")
+    if user.get("ryo", 0) < cost["ryo"]:
+        raise HTTPException(status_code=400, detail=f"Not enough Ryo — need {cost['ryo']}")
+
+    hero_shards[inst["template_id"]] = have - cost["shards"]
+    user["ryo"] = user.get("ryo", 0) - cost["ryo"]
+    jmods.append(body.modifier_id)
+    await db.users.update_one({"_id": user["_id"]}, {"$set": {
+        "ninjas": user["ninjas"], "hero_shards": hero_shards, "ryo": user["ryo"]}})
+    return {"profile": public_user(user), "instance_id": inst["instance_id"],
+            "jutsu_id": body.jutsu_id, "modifier_id": body.modifier_id}
+
+
+@api_router.post("/game/hero/revert")
+async def revert_hero(body: RevertIn, user: dict = Depends(get_current_user)):
+    """Revert a hero back to Lv.1 base form, refunding ALL materials invested:
+    EXP tomes (+ their Ryo gold cost), ascension crystals/items/Ryo, evolution
+    shards/items/Ryo, skill-rank shards/Ryo, and reforge shards/Ryo."""
+    inst = next((i for i in user.get("ninjas", []) if i["instance_id"] == body.instance_id), None)
+    if not inst:
+        raise HTTPException(status_code=404, detail="Hero not found")
+    tmpl = gd.CATALOG_BY_ID.get(inst["template_id"])
+    if not tmpl:
+        raise HTTPException(status_code=404, detail="Hero template not found")
+    native_rarity = tmpl["rarity"]
+    rarity = ex.effective_rarity(inst, tmpl)  # effective (ascended) rarity
+
+    if (inst.get("level", 1) == 1 and inst.get("exp", 0) == 0 and
+            inst.get("ascension", 0) == 0 and inst.get("stars", 1) == 1 and
+            inst.get("skill_rank", 1) == 1 and not gd.reforge_total(inst.get("reforge", {}))
+            and rarity == native_rarity):
+        raise HTTPException(status_code=400, detail="Hero is already at base level")
+
+    inventory = user.get("inventory", {})
+    hero_shards = user.setdefault("hero_shards", {})
+    ryo_refund = 0
+    shards_refund = 0
+
+    # 1) EXP invested → refund as tomes (largest first) + their gold cost
+    total_exp = inst.get("exp", 0)
+    for lv in range(1, inst["level"]):
+        total_exp += gd.hero_exp_to_next(lv)
+    ancient = total_exp // 6000
+    rem = total_exp % 6000
+    greater = rem // 1200
+    rem = rem % 1200
+    minor = rem // 250
+    if rem % 250:
+        minor += 1
+    if ancient:
+        inventory["exp_tome_ancient"] = inventory.get("exp_tome_ancient", 0) + ancient
+        ryo_refund += ancient * gd.EXP_TOME_GOLD_COST["exp_tome_ancient"]
+    if greater:
+        inventory["exp_tome_greater"] = inventory.get("exp_tome_greater", 0) + greater
+        ryo_refund += greater * gd.EXP_TOME_GOLD_COST["exp_tome_greater"]
+    if minor:
+        inventory["exp_tome_minor"] = inventory.get("exp_tome_minor", 0) + minor
+        ryo_refund += minor * gd.EXP_TOME_GOLD_COST["exp_tome_minor"]
+
+    # 2) Ascension costs → refund crystals, items, Ryo
+    asc = inst.get("ascension", 0)
+    for i in range(asc):
+        cost = gd.ascension_cost(rarity, i)
+        inventory["ascension_crystal"] = inventory.get("ascension_crystal", 0) + cost["ascension_crystal"]
+        ryo_refund += cost["ryo"]
+        for iid, qty in cost.get("items", {}).items():
+            inventory[iid] = inventory.get(iid, 0) + qty
+
+    # 3) Evolution (star) costs → refund shards + Ryo (cost is star-based, so
+    #    iterating by star number is correct regardless of which rarity each
+    #    star was earned at).
+    stars = inst.get("stars", 1)
+    _elem = tmpl.get("element")
+    for i in range(1, stars):
+        cost = gd.evolution_cost(rarity, i, _elem)
+        if not cost:
+            continue
+        shards_refund += cost["shards"]
+        ryo_refund += cost["ryo"]
+        for iid, qty in cost["items"].items():
+            inventory[iid] = inventory.get(iid, 0) + qty
+
+    # 3a) Fodder-based Evolution costs → restore the exact consumed hero
+    # instances recorded on this hero. Shard-based evolutions continue to use
+    # the normal shard refund path above.
+    for event in reversed(inst.get("evolution_fodder_history", [])):
+        for fodder in event.get("fodder", []):
+            if not any(n.get("instance_id") == fodder.get("instance_id") for n in user.get("ninjas", [])):
+                user.setdefault("ninjas", []).append(fodder)
+    inst["evolution_fodder_history"] = []
+
+    # 3b) Rarity Ascension costs → refund shards + Ryo + essence for each
+    #     tier the hero was ascended above its native rarity.
+    cur = native_rarity
+    while cur != rarity:
+        acost = prog.get_ascension_cost(cur, tmpl.get("element"))
+        if not acost:
+            break
+        shards_refund += acost["shards"]
+        ryo_refund += acost["ryo"]
+        for iid, qty in acost["items"].items():
+            inventory[iid] = inventory.get(iid, 0) + qty
+        nxt = prog.get_next_rarity(cur)
+        if not nxt:
+            break
+        cur = nxt
+
+    # 4) Skill-up costs → refund shards, Ryo
+    skill_rank = inst.get("skill_rank", 1)
+    for i in range(skill_rank - 1):
+        cost = gd.skill_rank_cost(rarity, i)
+        shards_refund += cost["shards"]
+        ryo_refund += cost["ryo"]
+
+    # 5) Reforge costs → refund shards, Ryo
+    total_reforges = gd.reforge_total(inst.get("reforge", {}))
+    for i in range(total_reforges):
+        cost = gd.reforge_cost(rarity, i)
+        shards_refund += cost["shards"]
+        ryo_refund += cost["ryo"]
+
+    if shards_refund:
+        hero_shards[inst["template_id"]] = hero_shards.get(inst["template_id"], 0) + shards_refund
+    user["ryo"] = user.get("ryo", 0) + ryo_refund
+
+    # Reset hero to base
+    inst["level"] = 1
+    inst["exp"] = 0
+    inst["ascension"] = 0
+    inst["stars"] = 1
+    inst["skill_rank"] = 1
+    inst["reforge"] = {}
+    inst["evolved_rarity"] = native_rarity  # undo rarity ascension
+    user["inventory"] = inventory
+
+    await db.users.update_one({"_id": user["_id"]}, {"$set": {
+        "ninjas": user["ninjas"], "inventory": inventory, "ryo": user["ryo"],
+        "hero_shards": hero_shards,
+    }})
+    await upsert_arena_snapshot(user)
+
+    return {
+        "profile": public_user(user),
+        "refunded": {
+            "exp_tome_ancient": ancient, "exp_tome_greater": greater, "exp_tome_minor": minor,
+            "ascension_crystal": sum(gd.ascension_cost(rarity, i)["ascension_crystal"] for i in range(asc)),
+            "shards": shards_refund, "ryo": ryo_refund,
+        },
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -1526,7 +2530,8 @@ async def gear_equip(body: GearEquipIn, user: dict = Depends(get_current_user)):
         if other.get("equipped_by") == body.instance_id and other["slot"] == g["slot"] and other["gear_id"] != g["gear_id"]:
             other["equipped_by"] = None
     g["equipped_by"] = body.instance_id
-    await db.users.update_one({"_id": user["_id"]}, {"$set": {"gear": user["gear"]}})
+    bump_mission(user, "equip_gear")
+    await db.users.update_one({"_id": user["_id"]}, {"$set": {"gear": user["gear"], "daily": user["daily"], "achievements": user.get("achievements")}})
     return {"profile": public_user(user), "equipped": g["gear_id"]}
 
 
@@ -1603,6 +2608,62 @@ async def material_fuse(body: FuseIn, user: dict = Depends(get_current_user)):
     return {"profile": public_user(user), "fused": {body.target_id: qty}}
 
 
+# ---------------------------------------------------------------------------
+# FORGE PRODUCTION — craft consumables from forge materials, gain forge XP.
+# ---------------------------------------------------------------------------
+@api_router.post("/game/forge/produce")
+async def forge_produce(body: ForgeProduceIn, user: dict = Depends(get_current_user)):
+    recipe = gd.forge_production_recipe(body.category, body.tier)
+    if not recipe:
+        raise HTTPException(status_code=400, detail="Invalid production recipe")
+
+    forge_level = user.get("forge_level", 1)
+    if forge_level < recipe["forge_level_req"]:
+        raise HTTPException(status_code=400, detail=f"Forge level {recipe['forge_level_req']} required")
+
+    inventory = user.get("inventory", {})
+    # Check all materials
+    for mat_id, need in recipe["materials"].items():
+        have = inventory.get(mat_id, 0)
+        if have < need:
+            mat_name = gd.ITEMS.get(mat_id, {}).get("name", mat_id)
+            raise HTTPException(status_code=400, detail=f"Not enough {mat_name} ({have}/{need})")
+
+    # Check ryo
+    if user.get("ryo", 0) < recipe["ryo"]:
+        raise HTTPException(status_code=400, detail=f"Not enough Ryo — need {recipe['ryo']}")
+
+    # Consume materials + ryo
+    for mat_id, need in recipe["materials"].items():
+        inventory[mat_id] -= need
+    user["ryo"] -= recipe["ryo"]
+
+    # Grant output item
+    out_id = recipe["output"]["id"]
+    inventory[out_id] = inventory.get(out_id, 0) + recipe["output"]["qty"]
+    user["inventory"] = inventory
+
+    # Grant forge XP and process level-ups
+    forge_xp = user.get("forge_xp", 0) + recipe["forge_xp"]
+    old_level = user.get("forge_level", 1)
+    new_level, _, _ = gd.forge_level_from_xp(forge_xp)
+    user["forge_xp"] = forge_xp
+    user["forge_level"] = new_level
+    leveled_up = new_level > old_level
+
+    await db.users.update_one({"_id": user["_id"]}, {"$set": {
+        "inventory": inventory, "ryo": user["ryo"],
+        "forge_xp": forge_xp, "forge_level": new_level}})
+
+    return {
+        "profile": public_user(user),
+        "produced": {"id": out_id, "name": recipe["output"]["name"], "qty": recipe["output"]["qty"]},
+        "forge_xp_gained": recipe["forge_xp"],
+        "forge_leveled_up": leveled_up,
+        "forge_new_level": new_level,
+    }
+
+
 @api_router.post("/game/gear/summon")
 async def gear_summon(body: GearSummonIn, user: dict = Depends(get_current_user)):
     """Armory summon — pulls gear (Rare+) using Gems or Gear Tickets.
@@ -1636,12 +2697,57 @@ async def gear_summon(body: GearSummonIn, user: dict = Depends(get_current_user)
     return {"profile": public_user(user), "results": results}
 
 
+# ---------------------------------------------------------------------------
+# CRYSTALS — equippable stat-boosting relics dropped by bosses. One per gear piece.
+# ---------------------------------------------------------------------------
+def _find_crystal(user: dict, crystal_id: str) -> dict:
+    c = next((x for x in user.get("crystals", []) if x.get("crystal_id") == crystal_id), None)
+    if not c:
+        raise HTTPException(status_code=404, detail="Crystal not found")
+    return c
+
+
+@api_router.post("/game/crystal/equip")
+async def crystal_equip(body: CrystalEquipIn, user: dict = Depends(get_current_user)):
+    c = _find_crystal(user, body.crystal_id)
+    g = next((x for x in user.get("gear", []) if x.get("gear_id") == body.gear_id), None)
+    if not g:
+        raise HTTPException(status_code=404, detail="Gear not found")
+    # one crystal per gear piece — unsocket whichever crystal holds this slot
+    for other in user.get("crystals", []):
+        if other.get("socketed_in") == body.gear_id and other["crystal_id"] != c["crystal_id"]:
+            other["socketed_in"] = None
+    c["socketed_in"] = body.gear_id
+    await db.users.update_one({"_id": user["_id"]}, {"$set": {"crystals": user["crystals"]}})
+    return {"profile": public_user(user), "equipped": c["crystal_id"]}
+
+
+@api_router.post("/game/crystal/unequip")
+async def crystal_unequip(body: CrystalUnequipIn, user: dict = Depends(get_current_user)):
+    c = _find_crystal(user, body.crystal_id)
+    c["socketed_in"] = None
+    await db.users.update_one({"_id": user["_id"]}, {"$set": {"crystals": user["crystals"]}})
+    return {"profile": public_user(user)}
+
+
 @api_router.post("/game/spire/complete")
 async def spire_complete(body: SpireCompleteIn, user: dict = Depends(get_current_user)):
     floor = body.floor
     if floor < 1:
         raise HTTPException(status_code=400, detail="Invalid floor")
-    current = user.get("spire_floor", 0)
+    path = body.spire_path or "normal"
+
+    # Enforce element-only team restriction server-side
+    if path != "normal":
+        _validate_spire_element(path, user)
+
+    # Per-path floor progress — each elemental path tracks independently
+    if path == "normal":
+        current = user.get("spire_floor", 0)
+    else:
+        spire_floors = user.get("spire_floors", {})
+        current = spire_floors.get(path, 0)
+
     if body.result != "win":
         return {"profile": public_user(user), "rewards": None, "result": "lose", "floor": floor}
     advancing = floor == current + 1
@@ -1649,30 +2755,59 @@ async def spire_complete(body: SpireCompleteIn, user: dict = Depends(get_current
     user["ryo"] = user.get("ryo", 0) + r["ryo"]
     gems_gained = 0
     if advancing:
-        # First clear of a Spire floor (you only ever advance to a new,
-        # unplayed floor) awards the beginner first-clear Gems; milestone
-        # floors grant an additional bonus on top.
-        gems_gained = gd.FIRST_CLEAR_GEMS
-        if floor % gd.SPIRE_FLOOR_MILESTONE_EVERY == 0:
-            gems_gained += gd.SPIRE_FLOOR_MILESTONE_GEMS_BASE + floor
-        user["gems"] = user.get("gems", 0) + gems_gained
+        if r.get("milestone"):
+            gems_gained = gd.SPIRE_MILESTONE_GEMS_BASE + floor
+            user["gems"] = user.get("gems", 0) + gems_gained
+        elif r.get("boss"):
+            gems_gained = gd.SPIRE_BOSS_GEMS_BASE + floor // 5
+            user["gems"] = user.get("gems", 0) + gems_gained
     hero_exp = distribute_hero_exp(user, body.participants or list(user.get("team", [])), body.survivors, r["hero_exp_base"])
     inventory = user.get("inventory", {})
     for iid, qty in r["items"].items():
         inventory[iid] = inventory.get(iid, 0) + qty
+    # Elemental essence — drops from elemental Spire paths (used for Evolution 3★+)
+    if path != "normal" and advancing:
+        essence_id = f"{path}_essence"
+        inventory[essence_id] = inventory.get(essence_id, 0) + (5 if r.get("boss") else 2)
+    # evo_essence also drops from normal Spire (supplementary Campaign source)
+    if advancing:
+        evo_qty = 1 + floor // 10
+        inventory["evo_essence"] = inventory.get("evo_essence", 0) + evo_qty
+
+    # Regular crystal drop — rare drop from Endless Spire (Chipped → Astral).
+    # Drop rate scales with floor depth: ~3% base, +0.1% per floor (capped).
+    # Boss crystas are NOT obtainable here — only regular stat crystals.
+    spire_crystal = None
+    if advancing and rng.random() < min(0.08, 0.03 + floor * 0.001):
+        _spire_diff = "nightmare" if floor >= 50 else ("hard" if floor >= 20 else "normal")
+        _spire_inst = ex.roll_crystal(_spire_diff)
+        user.setdefault("crystals", []).append(_spire_inst)
+        spire_crystal = ex.crystal_public(_spire_inst)
     user["inventory"] = inventory
     if advancing:
-        user["spire_floor"] = floor
+        if path == "normal":
+            user["spire_floor"] = floor
+        else:
+            spire_floors = user.get("spire_floors", {})
+            spire_floors[path] = floor
+            user["spire_floors"] = spire_floors
     bump_mission(user, "spire_win")
     bump_mission(user, "any_win")
     total_levels = sum(h["levels"] for h in hero_exp)
     if total_levels:
         bump_mission(user, "hero_levelup", total_levels)
+    level_up = await grant_player_exp(user, r.get("hero_exp_base", 0))
     await db.users.update_one({"_id": user["_id"]}, {"$set": {
         "ryo": user["ryo"], "gems": user.get("gems", 0), "ninjas": user["ninjas"], "inventory": inventory,
-        "spire_floor": user.get("spire_floor", current), "daily": user["daily"]}})
-    rewards = {"ryo": r["ryo"], "gems": gems_gained, "items": r["items"], "hero_exp": hero_exp, "boss": r["boss"], "advancing": advancing}
-    return {"profile": public_user(user), "rewards": rewards, "result": "win", "floor": floor, "advancing": advancing}
+        "crystals": user.get("crystals", []),
+        "spire_floor": user.get("spire_floor", current), "spire_floors": user.get("spire_floors", {}), "daily": user["daily"],
+        "level": user["level"], "exp": user["exp"]}})
+    rewards = {"ryo": r["ryo"], "gems": gems_gained, "items": r["items"], "hero_exp": hero_exp,
+               "boss": r["boss"], "milestone": r.get("milestone", False), "advancing": advancing,
+               "crystal": spire_crystal}
+    if path != "normal" and advancing:
+        rewards["essence"] = f"{path}_essence"
+    return {"profile": public_user(user), "rewards": rewards, "result": "win", "floor": floor, "advancing": advancing, "level_up": level_up}
 
 
 @api_router.post("/game/trial/complete")
@@ -1716,7 +2851,7 @@ async def trial_complete(body: TrialCompleteIn, user: dict = Depends(get_current
     user["inventory"] = inventory
     bump_mission(user, "trial_win")
     bump_mission(user, "any_win")
-    await grant_player_exp(user, rw.get("hero_exp", 40))
+    level_up = await grant_player_exp(user, rw.get("hero_exp", 40))
     total_levels = sum(h["levels"] for h in hero_exp)
     if total_levels:
         bump_mission(user, "hero_levelup", total_levels)
@@ -1730,20 +2865,24 @@ async def trial_complete(body: TrialCompleteIn, user: dict = Depends(get_current
     return {"profile": public_user(user),
             "rewards": {"ryo": rw.get("ryo", 0), "gems": gems_gained, "first_clear": first_clear,
                         "items": items_out, "hero_exp": hero_exp, "gear": gear_reward},
-            "result": "win"}
+            "result": "win", "level_up": level_up}
 
 
 @api_router.get("/game/tsukuyomi")
 async def tsukuyomi_list(user: dict = Depends(get_current_user)):
     """The Infinite Nightmare — 25 escalating bosses with basic + rare (gear-set)
-    drops and a difficulty selector. Progress is tracked per boss + difficulty."""
+    drops and a difficulty selector. Progress is tracked per boss + difficulty.
+    Stages unlock sequentially: a stage is only playable after the previous one
+    is cleared."""
     progress = user.get("tsukuyomi") or {}
+    highest_cleared = user.get("tsukuyomi_highest_cleared", 0)
     return {
-        "bosses": [gd.tsukuyomi_boss_public(b) for b in gd.TSUKUYOMI_BOSSES],
+        "bosses": [gd.tsukuyomi_boss_public(b, progress, highest_cleared) for b in gd.TSUKUYOMI_BOSSES],
         "difficulties": gd.TSUKUYOMI_DIFFICULTIES,
         "progress": progress,
         "first_clears": user.get("tsukuyomi_fc") or {},
         "energy_cost": gd.ENERGY_COST["tsukuyomi"],
+        "highest_cleared": highest_cleared,
     }
 
 
@@ -1768,6 +2907,26 @@ async def tsukuyomi_complete(body: TsukuyomiCompleteIn, user: dict = Depends(get
     for iid, qty in r["items"].items():
         inventory[iid] = inventory.get(iid, 0) + qty
 
+    # Forge material drops — Tsukuyomi bosses drop high-tier materials.
+    tsuku_chapter = 30 + boss.get("index", 1) * 3   # map boss index to a high chapter
+    _fc_done = (user.get("tsukuyomi_fc") or {}).get(body.boss_id, [])
+    _is_fc = body.difficulty not in _fc_done
+    forge_drops = gd.roll_forge_drops(tsuku_chapter, True, "tsukuyomi_dreamlord", _is_fc)
+    if forge_drops:
+        for iid, qty in forge_drops.items():
+            inventory[iid] = inventory.get(iid, 0) + qty
+
+    # Nightmare material drops — nightmare_dust, dream_fragment, lunar_essence
+    # Used for high-star Evolution (5★+) and Ascension (SSR+)
+    _tsuku_mats = {
+        "normal":   {"nightmare_dust": 3},
+        "hard":     {"nightmare_dust": 5, "dream_fragment": 2},
+        "nightmare":{"nightmare_dust": 8, "dream_fragment": 4, "lunar_essence": 1},
+    }
+    _mat_drops = _tsuku_mats.get(body.difficulty, {"nightmare_dust": 3})
+    for iid, qty in _mat_drops.items():
+        inventory[iid] = inventory.get(iid, 0) + qty
+
     # RARE drop — a single random piece of the boss's signature gear set.
     gear_reward = None
     rare_hit = rng.random() < r["rare_chance"]
@@ -1776,6 +2935,39 @@ async def tsukuyomi_complete(body: TsukuyomiCompleteIn, user: dict = Depends(get
         user.setdefault("gear", []).append(g)
         gear_reward = gear_public(g)
 
+    # BOSS CRYSTA drop — the signature crystal for this Nightmare boss.
+    # Drops at the same super-rare rate as the old crystal drop (a fraction
+    # of the boss's gear rare-drop chance) but always yields THIS boss's
+    # signature crystal, not a random one.
+    crystal_reward = None
+    crystal_chance = r["rare_chance"] * ex.CRYSTAL_DROP_FRACTION
+    crystal_hit = rng.random() < crystal_chance
+    if crystal_hit:
+        bc_instance = ex.roll_boss_crysta(body.boss_id)
+        if bc_instance:
+            user.setdefault("crystals", []).append(bc_instance)
+            crystal_reward = ex.crystal_public(bc_instance)
+
+    # BOSS CARD drop — the nightmare boss itself as a playable hero card.
+    # Super-low chance per difficulty. Nightmare bosses are NOT summonable;
+    # this is the ONLY way to obtain their cards.
+    card_reward = None
+    card_chance = gd.TSUKUYOMI_CARD_DROP_CHANCE.get(body.difficulty, 0.005)
+    card_hit = rng.random() < card_chance
+    if card_hit:
+        boss_template_id = boss.get("template_id")
+        if boss_template_id and boss_template_id in gd.CATALOG_BY_ID:
+            tmpl, is_dupe, shards = _grant_summoned_hero(user, boss_template_id)
+            card_reward = {
+                "template_id": boss_template_id,
+                "name": tmpl["name"],
+                "rarity": tmpl["rarity"],
+                "element": tmpl["element"],
+                "portrait": tmpl["portrait"],
+                "duplicate": is_dupe,
+                "shards_gained": shards,
+            }
+
     # progress: remember the highest difficulty cleared per boss
     tsuku = user.get("tsukuyomi") or {}
     order = {"normal": 1, "hard": 2, "nightmare": 3}
@@ -1783,6 +2975,14 @@ async def tsukuyomi_complete(body: TsukuyomiCompleteIn, user: dict = Depends(get
     if not prev or order.get(body.difficulty, 0) > order.get(prev, 0):
         tsuku[body.boss_id] = body.difficulty
     user["tsukuyomi"] = tsuku
+
+    # Sequential progression: update highest cleared stage index.
+    # A stage counts as fully cleared only when ALL difficulties are beaten.
+    boss_idx = boss.get("index", 1)
+    highest_cleared = user.get("tsukuyomi_highest_cleared", 0)
+    if tsuku.get(body.boss_id) == "nightmare" and boss_idx > highest_cleared:
+        highest_cleared = boss_idx
+    user["tsukuyomi_highest_cleared"] = highest_cleared
 
     # FIRST-CLEAR BONUS — one-time per (boss, difficulty).
     fc = user.get("tsukuyomi_fc") or {}
@@ -1801,18 +3001,26 @@ async def tsukuyomi_complete(body: TsukuyomiCompleteIn, user: dict = Depends(get
 
     user["inventory"] = inventory
     bump_mission(user, "any_win")
-    await grant_player_exp(user, r["hero_exp"])
+    level_up = await grant_player_exp(user, r["hero_exp"])
     total_levels = sum(h["levels"] for h in hero_exp)
     if total_levels:
         bump_mission(user, "hero_levelup", total_levels)
     await db.users.update_one({"_id": user["_id"]}, {"$set": {
         "ryo": user["ryo"], "gems": user.get("gems", 0), "wins": user["wins"], "ninjas": user["ninjas"], "inventory": inventory,
-        "gear": user.get("gear", []), "daily": user["daily"], "tsukuyomi": tsuku, "tsukuyomi_fc": fc,
+        "gear": user.get("gear", []), "crystals": user.get("crystals", []),
+        "daily": user["daily"], "tsukuyomi": tsuku, "tsukuyomi_fc": fc,
+        "tsukuyomi_highest_cleared": highest_cleared,
         "level": user["level"], "exp": user["exp"]}})
     return {"profile": public_user(user), "result": "win",
             "rewards": {"ryo": r["ryo"], "items": r["items"], "hero_exp": hero_exp,
                         "gear": gear_reward, "rare_hit": rare_hit, "rare_chance": r["rare_chance"],
-                        "gear_set_name": boss["gear_set_name"], "first_clear_bonus": first_clear_bonus}}
+                        "gear_set_name": boss["gear_set_name"], "first_clear_bonus": first_clear_bonus,
+                        "crystal": crystal_reward,
+                        "crystal_chance": round(crystal_chance, 4),
+                        "card": card_reward,
+                        "card_chance": round(card_chance, 4)},
+            "level_up": level_up,
+            "highest_cleared": highest_cleared}
 
 
 @api_router.get("/game/shop")
@@ -1902,12 +3110,15 @@ async def get_admin_user(user: dict = Depends(get_current_user)) -> dict:
 
 
 async def load_catalog_config():
-    """Load admin-created heroes + portrait overrides from Mongo into the live catalog."""
+    """Load admin-created heroes + portrait/hero overrides from Mongo into the live catalog."""
     try:
         cfg = await db.game_config.find_one({"_id": "catalog"})
         custom = (cfg or {}).get("custom_heroes", [])
         overrides = (cfg or {}).get("portrait_overrides", {})
-        gd.load_dynamic(custom, overrides)
+        hero_overrides = (cfg or {}).get("hero_overrides", {})
+        tsuku_portraits = (cfg or {}).get("tsukuyomi_portrait_overrides", {})
+        gd.load_dynamic(custom, overrides, hero_overrides)
+        gd.load_tsukuyomi_portraits(tsuku_portraits)
     except Exception as e:
         logger.warning("Could not load dynamic catalog config (%s); using static catalog", e)
 
@@ -1915,7 +3126,9 @@ async def load_catalog_config():
 async def persist_catalog_config():
     await db.game_config.update_one(
         {"_id": "catalog"},
-        {"$set": {"custom_heroes": gd._CUSTOM_HEROES, "portrait_overrides": gd._PORTRAIT_OVERRIDES}},
+        {"$set": {"custom_heroes": gd._CUSTOM_HEROES, "portrait_overrides": gd._PORTRAIT_OVERRIDES,
+                  "hero_overrides": gd._HERO_OVERRIDES,
+                  "tsukuyomi_portrait_overrides": gd._TSUKUYOMI_PORTRAIT_OVERRIDES}},
         upsert=True,
     )
 
@@ -2100,6 +3313,44 @@ async def admin_save_hero(body: HeroSaveIn, _: dict = Depends(get_admin_user)):
     return {"hero": _hero_public(gd.CATALOG_BY_ID[hid])}
 
 
+@api_router.post("/admin/hero/edit")
+async def admin_edit_hero(body: HeroSaveIn, _: dict = Depends(get_admin_user)):
+    """Edit ANY hero (static or custom) — rarity, element, role, name, title,
+    lore, base_stats, jutsus. For custom heroes, upserts the full hero dict;
+    for static heroes, applies field-level overrides that merge on top of
+    the original catalog entry."""
+    if body.element not in gd.ELEMENTS or body.rarity not in gd.RARITIES or body.role not in gd.ROLES:
+        raise HTTPException(status_code=400, detail="Invalid element, rarity or role")
+    hid = body.id
+    if not hid or hid not in gd.CATALOG_BY_ID:
+        raise HTTPException(status_code=404, detail="Hero not found")
+
+    fields = {
+        "name": body.name.strip(),
+        "title": body.title.strip() or "Unknown Shinobi",
+        "element": body.element,
+        "rarity": body.rarity,
+        "role": body.role,
+        "lore": body.lore.strip(),
+        "base_stats": gd.clamp_stats(body.base_stats, body.rarity, body.role),
+    }
+    if body.jutsus is not None:
+        fields["jutsus"] = body.jutsus
+    if body.portrait:
+        fields["portrait"] = body.portrait
+
+    if gd.is_custom(hid):
+        # Custom hero — full upsert (keeps existing jutsus if not provided)
+        existing = gd.CATALOG_BY_ID[hid]
+        hero = {**existing, **fields}
+        gd.upsert_custom_hero(hero)
+    else:
+        # Static hero — field-level override
+        gd.set_hero_override(hid, fields)
+    await persist_catalog_config()
+    return {"hero": _hero_public(gd.CATALOG_BY_ID[hid])}
+
+
 @api_router.post("/admin/hero/portrait")
 async def admin_upload_portrait(body: PortraitUploadIn, _: dict = Depends(get_admin_user)):
     if body.template_id not in gd.CATALOG_BY_ID:
@@ -2126,6 +3377,55 @@ async def admin_reset_portrait(hid: str, _: dict = Depends(get_admin_user)):
     (CUSTOM_DIR / f"{hid}.png").unlink(missing_ok=True)
     await persist_catalog_config()
     return {"hero": _hero_public(gd.CATALOG_BY_ID[hid])}
+
+
+@api_router.get("/admin/tsukuyomi")
+async def admin_list_tsukuyomi(_: dict = Depends(get_admin_user)):
+    """List all Tsukuyomi nightmare bosses with their current portrait info."""
+    return {
+        "bosses": [
+            {
+                "id": b["id"], "index": b["index"], "name": b["name"],
+                "template_id": b["template_id"], "rarity": b["rarity"],
+                "element": b["element"],
+                "portrait": gd._TSUKUYOMI_PORTRAIT_OVERRIDES.get(b["id"], b["portrait"]),
+                "default_portrait": b["portrait"],
+                "portrait_overridden": b["id"] in gd._TSUKUYOMI_PORTRAIT_OVERRIDES,
+            }
+            for b in gd.TSUKUYOMI_BOSSES
+        ],
+    }
+
+
+@api_router.post("/admin/tsukuyomi/portrait")
+async def admin_tsukuyomi_portrait(body: PortraitUploadIn, _: dict = Depends(get_admin_user)):
+    """Upload a custom portrait for a Tsukuyomi nightmare boss."""
+    boss = gd.TSUKUYOMI_BY_ID.get(body.template_id)
+    if not boss:
+        raise HTTPException(status_code=404, detail="Tsukuyomi boss not found")
+    portrait = _save_portrait_png(f"tsuku_{body.template_id}", body.image)
+    gd.set_tsukuyomi_portrait(body.template_id, portrait)
+    await persist_catalog_config()
+    return {
+        "id": boss["id"], "name": boss["name"],
+        "portrait": portrait, "portrait_overridden": True,
+    }
+
+
+@api_router.delete("/admin/tsukuyomi/{boss_id}/portrait")
+async def admin_reset_tsukuyomi_portrait(boss_id: str, _: dict = Depends(get_admin_user)):
+    """Reset a Tsukuyomi boss portrait back to the hero template's default."""
+    boss = gd.TSUKUYOMI_BY_ID.get(boss_id)
+    if not boss:
+        raise HTTPException(status_code=404, detail="Tsukuyomi boss not found")
+    if not gd.clear_tsukuyomi_portrait(boss_id):
+        raise HTTPException(status_code=400, detail="This boss has no overridden portrait")
+    (CUSTOM_DIR / f"tsuku_{boss_id}.png").unlink(missing_ok=True)
+    await persist_catalog_config()
+    return {
+        "id": boss["id"], "name": boss["name"],
+        "portrait": boss["portrait"], "portrait_overridden": False,
+    }
 
 
 @api_router.delete("/admin/hero/{hid}")
@@ -2167,6 +3467,105 @@ async def admin_clear_banner(_: dict = Depends(get_admin_user)):
     FEATURED_BANNER["template_id"] = None
     await db.game_config.update_one({"_id": "banner"}, {"$set": {"template_id": None}}, upsert=True)
     return {"banner": None}
+
+
+# ---------------------------------------------------------------------------
+# ADMIN — Gear/Equipment editor (set bonuses, rarity meta, set icons).
+# Overrides are merged onto the static GEAR_SETS / GEAR_RARITY_META dicts and
+# persisted to Mongo so they survive restarts.
+# ---------------------------------------------------------------------------
+async def load_gear_config():
+    doc = await db.game_config.find_one({"_id": "gear_config"}) or {}
+    sets = doc.get("sets")
+    if isinstance(sets, dict):
+        for sid, fields in sets.items():
+            if sid in gd.GEAR_SETS and isinstance(fields, dict):
+                gd.GEAR_SETS[sid].update(fields)
+    rmeta = doc.get("rarity_meta")
+    if isinstance(rmeta, dict):
+        for r, fields in rmeta.items():
+            if r in gd.GEAR_RARITY_META and isinstance(fields, dict):
+                gd.GEAR_RARITY_META[r].update(fields)
+
+
+async def persist_gear_config():
+    await db.game_config.update_one(
+        {"_id": "gear_config"},
+        {"$set": {"sets": gd.GEAR_SETS, "rarity_meta": gd.GEAR_RARITY_META}},
+        upsert=True,
+    )
+
+
+class ImageUploadIn(BaseModel):
+    image: str  # base64 (optionally a data URL)
+
+
+class GearSetIn(BaseModel):
+    name: Optional[str] = None
+    color: Optional[str] = None
+    bonus2: Optional[dict] = None
+    bonus4: Optional[dict] = None
+
+
+class GearRarityIn(BaseModel):
+    name: Optional[str] = None
+    color: Optional[str] = None
+    mult: Optional[float] = None
+    subs: Optional[int] = None
+    tier: Optional[int] = None
+
+
+@api_router.get("/admin/gear-config")
+async def admin_get_gear_config(_: dict = Depends(get_admin_user)):
+    return {"sets": gd.GEAR_SETS, "rarities": gd.GEAR_RARITIES, "rarity_meta": gd.GEAR_RARITY_META,
+            "slots": gd.GEAR_SLOTS, "slot_meta": gd.GEAR_SLOT_META,
+            "substat_pool": gd.GEAR_SUBSTAT_POOL}
+
+
+@api_router.put("/admin/gear-set/{set_id}")
+async def admin_update_gear_set(set_id: str, body: GearSetIn, _: dict = Depends(get_admin_user)):
+    if set_id not in gd.GEAR_SETS:
+        raise HTTPException(status_code=404, detail="Gear set not found")
+    s = gd.GEAR_SETS[set_id]
+    if body.name is not None:
+        s["name"] = body.name[:40]
+    if body.color is not None:
+        s["color"] = body.color
+    if body.bonus2 is not None:
+        s["bonus2"] = body.bonus2
+    if body.bonus4 is not None:
+        s["bonus4"] = body.bonus4
+    await persist_gear_config()
+    return {"set": gd.GEAR_SETS[set_id]}
+
+
+@api_router.post("/admin/gear-set/{set_id}/icon")
+async def admin_upload_gear_icon(set_id: str, body: ImageUploadIn, _: dict = Depends(get_admin_user)):
+    if set_id not in gd.GEAR_SETS:
+        raise HTTPException(status_code=404, detail="Gear set not found")
+    icon = _save_portrait_png(f"gear_{set_id}", body.image)
+    gd.GEAR_SETS[set_id]["icon"] = icon
+    await persist_gear_config()
+    return {"set": gd.GEAR_SETS[set_id]}
+
+
+@api_router.put("/admin/gear-rarity/{rarity}")
+async def admin_update_gear_rarity(rarity: str, body: GearRarityIn, _: dict = Depends(get_admin_user)):
+    if rarity not in gd.GEAR_RARITY_META:
+        raise HTTPException(status_code=404, detail="Rarity not found")
+    m = gd.GEAR_RARITY_META[rarity]
+    if body.name is not None:
+        m["name"] = body.name[:40]
+    if body.color is not None:
+        m["color"] = body.color
+    if body.mult is not None:
+        m["mult"] = float(body.mult)
+    if body.subs is not None:
+        m["subs"] = max(0, int(body.subs))
+    if body.tier is not None:
+        m["tier"] = max(1, int(body.tier))
+    await persist_gear_config()
+    return {"rarity_meta": gd.GEAR_RARITY_META[rarity]}
 
 
 # ---------------------------------------------------------------------------
@@ -2279,93 +3678,6 @@ async def admin_set_tuning(body: dict = Body(...), _: dict = Depends(get_admin_u
 
 
 # ---------------------------------------------------------------------------
-# ADMIN — Campaign stage overrides: edit enemy roster, levels, rewards,
-# first-clear bonuses and boss mechanic per stage. Persists to Mongo.
-# ---------------------------------------------------------------------------
-async def load_stage_overrides():
-    doc = await db.game_config.find_one({"_id": "stage_overrides"}) or {}
-    gd.apply_stage_overrides(doc.get("overrides") or {})
-
-
-@api_router.get("/admin/stages")
-async def admin_list_stages(_: dict = Depends(get_admin_user)):
-    enriched = [
-        {**s, "recommended_power": sum(gd.ninja_power(e["template_id"], e["level"]) for e in s["enemies"])}
-        for s in gd.STAGES
-    ]
-    return {"stages": enriched, "boss_mechanics": gd.BOSS_MECHANICS,
-            "overrides": gd.stage_overrides_snapshot()}
-
-
-@api_router.post("/admin/stage")
-async def admin_set_stage(body: dict = Body(...), _: dict = Depends(get_admin_user)):
-    sid = body.get("stage_id")
-    if sid not in gd.STAGES_BY_ID:
-        raise HTTPException(status_code=404, detail="Stage not found")
-    ov = {}
-    if "enemies" in body:
-        ov["enemies"] = [
-            {"template_id": e["template_id"], "level": int(e["level"])}
-            for e in body["enemies"] if e.get("template_id") in gd.CATALOG_BY_ID
-        ]
-    if "rewards" in body:
-        ov["rewards"] = body["rewards"]
-    if "first_clear" in body:
-        ov["first_clear"] = body["first_clear"]
-    if "boss_mechanic" in body:
-        ov["boss_mechanic"] = body["boss_mechanic"]
-    gd.apply_stage_overrides({**gd.stage_overrides_snapshot(), sid: ov})
-    await db.game_config.update_one({"_id": "stage_overrides"},
-                                    {"$set": {"overrides": gd.stage_overrides_snapshot()}}, upsert=True)
-    s = gd.STAGES_BY_ID[sid]
-    return {"stage": {**s, "recommended_power": sum(gd.ninja_power(e["template_id"], e["level"]) for e in s["enemies"])}}
-
-
-@api_router.post("/admin/stage/reset")
-async def admin_reset_stage(body: dict = Body(...), _: dict = Depends(get_admin_user)):
-    sid = body.get("stage_id")
-    if sid not in gd.STAGES_BY_ID:
-        raise HTTPException(status_code=404, detail="Stage not found")
-    overrides = gd.stage_overrides_snapshot()
-    overrides.pop(sid, None)
-    gd.apply_stage_overrides(overrides)
-    await db.game_config.update_one({"_id": "stage_overrides"},
-                                    {"$set": {"overrides": overrides}}, upsert=True)
-    s = gd.STAGES_BY_ID[sid]
-    return {"stage": {**s, "recommended_power": sum(gd.ninja_power(e["template_id"], e["level"]) for e in s["enemies"])}}
-
-
-# ---------------------------------------------------------------------------
-# ADMIN — Tsukuyomi (Goddess) boss overrides: base level, rare drop chance,
-# signature gear set per dream-boss. Persists to Mongo.
-# ---------------------------------------------------------------------------
-async def load_tsukuyomi_overrides():
-    doc = await db.game_config.find_one({"_id": "tsukuyomi_overrides"}) or {}
-    gd.apply_tsukuyomi_overrides(doc.get("overrides") or {})
-
-
-@api_router.get("/admin/tsukuyomi")
-async def admin_list_tsukuyomi(_: dict = Depends(get_admin_user)):
-    return {"bosses": [gd.tsukuyomi_boss_public(b) for b in gd.TSUKUYOMI_BOSSES],
-            "gear_sets": gd.GEAR_SETS, "overrides": gd.tsukuyomi_overrides_snapshot()}
-
-
-@api_router.post("/admin/tsukuyomi")
-async def admin_set_tsukuyomi(body: dict = Body(...), _: dict = Depends(get_admin_user)):
-    bid = body.get("boss_id")
-    if bid not in gd.TSUKUYOMI_BY_ID:
-        raise HTTPException(status_code=404, detail="Boss not found")
-    ov = {}
-    for k in ("base_level", "rare_chance", "gear_set"):
-        if k in body:
-            ov[k] = body[k]
-    gd.apply_tsukuyomi_overrides({**gd.tsukuyomi_overrides_snapshot(), bid: ov})
-    await db.game_config.update_one({"_id": "tsukuyomi_overrides"},
-                                    {"$set": {"overrides": gd.tsukuyomi_overrides_snapshot()}}, upsert=True)
-    return {"boss": gd.tsukuyomi_boss_public(gd.TSUKUYOMI_BY_ID[bid])}
-
-
-# ---------------------------------------------------------------------------
 # ADMIN — Hero base-stat overrides: tweak any hero's stats live (static or
 # custom). Persisted separately so static catalog art/lore is preserved.
 # ---------------------------------------------------------------------------
@@ -2384,7 +3696,57 @@ async def admin_set_hero_stats(body: dict = Body(...), _: dict = Depends(get_adm
         raise HTTPException(status_code=400, detail="Could not set stats")
     await db.game_config.update_one({"_id": "stat_overrides"},
                                     {"$set": {"overrides": gd.stat_overrides_snapshot()}}, upsert=True)
-    return {"hero": gd._hero_public(gd.CATALOG_BY_ID[hid])}
+    return {"hero": _hero_public(gd.CATALOG_BY_ID[hid])}
+
+
+# ---------------------------------------------------------------------------
+# ADMIN — Game Config (Balance, Heroes & Stats). Hybrid DB-backed overrides
+# applied live to game_data module attributes + persisted to Mongo.
+# ---------------------------------------------------------------------------
+@api_router.get("/admin/config")
+async def admin_get_config(_: dict = Depends(get_admin_user)):
+    return {"config": ac.config_by_category(), "all": ac.config_snapshot()}
+
+
+@api_router.post("/admin/config")
+async def admin_set_config(body: dict = Body(...), _: dict = Depends(get_admin_user)):
+    try:
+        snap = await ac.save_game_config(db, body)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return {"config": snap, "summon_rates": gd.summon_rates("gems"), "summon_rates_ryo": gd.summon_rates("ryo")}
+
+
+# ---------------------------------------------------------------------------
+# ADMIN — Stage editor (enemies, rewards, first-clear, boss mechanic).
+# ---------------------------------------------------------------------------
+@api_router.get("/admin/stages-config")
+async def admin_get_stages_config(_: dict = Depends(get_admin_user)):
+    stages = [{**s, "recommended_power": sum(gd.ninja_power(e["template_id"], e["level"]) for e in s["enemies"])}
+              for s in gd.STAGES]
+    return {"stages": stages, "boss_mechanics": ac._json_safe(gd.BOSS_MECHANICS),
+            "hero_ids": sorted(gd.CATALOG_BY_ID.keys())}
+
+
+@api_router.put("/admin/stage/{stage_id}")
+async def admin_update_stage(stage_id: str, body: dict = Body(...), _: dict = Depends(get_admin_user)):
+    try:
+        updated = await ac.save_stage_override(db, stage_id, body)
+    except KeyError:
+        raise HTTPException(status_code=404, detail="Stage not found")
+    return {"stage": updated}
+
+
+# ---------------------------------------------------------------------------
+# ADMIN — Boss mechanic editor (phases, multipliers, immunities, adds).
+# ---------------------------------------------------------------------------
+@api_router.put("/admin/boss-mechanic/{mech_id}")
+async def admin_update_boss_mechanic(mech_id: str, body: dict = Body(...), _: dict = Depends(get_admin_user)):
+    try:
+        updated = await ac.save_boss_override(db, mech_id, body)
+    except KeyError:
+        raise HTTPException(status_code=404, detail="Boss mechanic not found")
+    return {"mechanic": updated}
 
 
 # ---------------------------------------------------------------------------
@@ -2620,9 +3982,11 @@ async def startup():
     await load_banner()
     await load_economy()
     await load_tuning()
-    await load_stage_overrides()
-    await load_tsukuyomi_overrides()
     await load_stat_overrides()
+    await load_gear_config()
+    await ac.load_game_config(db)
+    await ac.load_stage_overrides(db)
+    await ac.load_boss_overrides(db)
     admin_email = os.environ.get("ADMIN_EMAIL", "admin@shinobi.com").lower()
     admin_password = os.environ.get("ADMIN_PASSWORD", "admin123")
     existing = await db.users.find_one({"email": admin_email})

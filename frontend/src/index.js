@@ -2,6 +2,7 @@ import React from "react";
 import ReactDOM from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import "@/index.css";
+import "@/cinematics.css";
 import App from "@/App";
 
 const queryClient = new QueryClient({
@@ -14,3 +15,12 @@ root.render(
     <App />
   </QueryClientProvider>,
 );
+
+// Register the service worker for PWA offline-capable asset caching.
+// API calls (player progression, currencies, battle results) are never
+// cached — the server stays authoritative for all mutable game state.
+if ("serviceWorker" in navigator) {
+  window.addEventListener("load", () => {
+    navigator.serviceWorker.register(`${process.env.PUBLIC_URL || ""}/service-worker.js`).catch(() => {});
+  });
+}
